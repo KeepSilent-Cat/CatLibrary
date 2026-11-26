@@ -732,10 +732,10 @@ fn build_index(root: &Path, app: &tauri::AppHandle, filter: &FilterState) -> Res
             .get("media")
             .and_then(|item| item.get("path"))
             .and_then(|item| item.as_str());
-          if let Some(raw) = raw {
-            if let Some(url) = media_url_from_block(raw, "", false) {
-              cover_url = Some(url.replace("/file?", "/thumb?").replace("&t=&", "&"));
-            }
+          if let Some(path) = raw.and_then(block_asset_path) {
+            // 这里绝不能带 t=（哪怕是空的）：页面会再追加 &t=真token，
+            // 服务端 query_value 只取第一个 t，空串直接 401，封面全变空白。
+            cover_url = Some(format!("/thumb?p={}", encode_component(&path)));
           }
           break;
         }
@@ -893,6 +893,9 @@ mod tests {
   use super::*;
   use std::io::{Read, Write};
 
+  /// 分级过滤是进程级静态量，用到它的测试要串行，否则会互相覆盖。
+  static FILTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
   fn spawn_server(root: PathBuf, token: &str) -> (SocketAddr, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -1046,6 +1049,7 @@ mod tests {
     // 曾经因此被当成"唯一章节"，整本书只剩一章。
     fs::write(novel_dir.join("intro.json"), r#"{"title":"简介"}"#).expect("intro json");
 
+    let _guard = FILTER_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut reports = HashMap::new();
     reports.insert("rep_1".to_string(), 0u8);
     set_filter(2, HashMap::new(), reports);
@@ -1079,6 +1083,51 @@ mod tests {
     assert!(chapter["text"].as_str().expect("text").contains("测试章节2"));
   }
 
+  fn tiny_jpeg(size: u32) -> Vec<u8> {
+    let rgb = image::RgbImage::from_fn(size, size, |x, y| {
+      image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+    });
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 80)
+      .encode(rgb.as_ref(), size, size, image::ExtendedColorType::Rgb8)
+      .expect("encode");
+    buffer.into_inner()
+  }
+
+  /// 报道封面曾经全空白：build_index 生成的地址是 `/thumb?t=&p=…`，
+  /// 页面再用 q() 追加 `&t=<真token>`，而服务端 query_value 只取第一个 t（空串）→ 401。
+  #[test]
+  fn report_cover_url_has_no_empty_token() {
+    let root = temp_root();
+    let media_dir = root.join("reports").join("rep_cover").join("source").join("图片");
+    fs::create_dir_all(&media_dir).expect("mkdir");
+    let image_path = media_dir.join("01.jpg");
+    fs::write(&image_path, tiny_jpeg(48)).expect("写图");
+
+    // 复刻 report.json 里保存的 asset URL 形式
+    let raw = format!(
+      "http://asset.localhost/{}",
+      encode_component(&image_path.to_string_lossy())
+    );
+    let path = block_asset_path(&raw).expect("还原路径");
+    assert_eq!(PathBuf::from(&path), image_path);
+
+    let _guard = FILTER_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    set_filter(2, HashMap::new(), HashMap::new());
+
+    let cover = format!("/thumb?p={}", encode_component(&path));
+    assert!(
+      !cover.contains("t="),
+      "封面地址不能带 t=（空 token 会让页面追加的 &t= 失效）：{cover}"
+    );
+
+    let (addr, stop) = spawn_server(root, "secret");
+    let (status, headers, body) = raw_request(addr, &format!("{cover}&t=secret"), "");
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(status, 200, "报道封面必须能取到");
+    assert!(headers.contains("image/jpeg"));
+    assert!(!body.is_empty());
+  }
   /// 真实库冒烟测试（默认跳过）：需要本机存在 D:\CatLibrary\library。
   /// 用 `cargo test --release real_library_smoke -- --ignored` 手动跑。
   #[test]
@@ -1088,6 +1137,7 @@ mod tests {
     if !root.is_dir() {
       return;
     }
+    let _guard = FILTER_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     set_filter(2, HashMap::new(), HashMap::new());
     let (addr, stop) = spawn_server(root.clone(), "smoke");
 
@@ -1126,6 +1176,20 @@ mod tests {
           }
         });
         let Some(image_url) = image_url else { continue };
+
+        // 封面地址按 build_index 的方式拼，必须不带空 t=
+        if let Some(raw_path) = blocks.iter().find_map(|block| {
+          if block["type"] == "image" {
+            block["media"]["path"].as_str().and_then(block_asset_path)
+          } else {
+            None
+          }
+        }) {
+          let cover = format!("/thumb?p={}&t=smoke", encode_component(&raw_path));
+          let (cover_status, cover_headers, _) = raw_request(addr, &cover, "");
+          assert_eq!(cover_status, 200, "报道封面必须可访问");
+          assert!(cover_headers.contains("image/jpeg"));
+        }
         let (image_status, image_headers, image_body) = raw_request(addr, &image_url, "");
         assert_eq!(image_status, 200, "报道图片必须可访问：{image_url}");
         assert!(image_headers.contains("image/jpeg"), "应返回图片：{image_headers}");
@@ -1171,15 +1235,19 @@ fn encode_component(value: &str) -> String {
 
 /// 把 report.json 里的 asset URL 或绝对路径，转成手机端可用的链接。
 /// 图片走 /img 缩放（原图动辄几 MB），视频和音频仍走 /file 流式播放。
-fn media_url_from_block(raw: &str, token: &str, scaled: bool) -> Option<String> {
+fn block_asset_path(raw: &str) -> Option<String> {
   let marker = "http://asset.localhost/";
-  let path = if let Some(rest) = raw.strip_prefix(marker) {
-    percent_decode(rest)
-  } else if raw.starts_with('/') || raw.chars().nth(1) == Some(':') {
-    raw.to_string()
-  } else {
-    return None;
-  };
+  if let Some(rest) = raw.strip_prefix(marker) {
+    return Some(percent_decode(rest));
+  }
+  if raw.starts_with('/') || raw.chars().nth(1) == Some(':') {
+    return Some(raw.to_string());
+  }
+  None
+}
+
+fn media_url_from_block(raw: &str, token: &str, scaled: bool) -> Option<String> {
+  let path = block_asset_path(raw)?;
   if scaled {
     Some(format!(
       "/img?t={token}&w=1400&p={}",

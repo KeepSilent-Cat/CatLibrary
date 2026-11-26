@@ -17,6 +17,7 @@
         --muted: rgba(243, 240, 247, 0.52);
       }
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      [hidden] { display: none !important; }
       html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -58,6 +59,12 @@
         background: #1c1722; aspect-ratio: 3 / 4;
       }
       .card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .card video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .card .ph {
+        width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+        font-size: 30px; color: rgba(190, 205, 255, 0.55);
+        background: linear-gradient(140deg, #1b2135, #10141f);
+      }
       .card .meta {
         position: absolute; inset: auto 0 0 0; padding: 8px 9px;
         background: linear-gradient(180deg, transparent, rgba(10, 8, 14, 0.92));
@@ -201,18 +208,39 @@
           return q('/api/cover?c=' + item.category + '&id=' + encodeURIComponent(item.id));
         }
 
+        // 封面拿不到时不要留一块白：给个能点的占位块
+        function showPlaceholder(card, item, node) {
+          if (node && node.parentNode) node.parentNode.removeChild(node);
+          if (card.querySelector('.ph')) return;
+          var ph = document.createElement('div');
+          ph.className = 'ph';
+          ph.textContent = item.category === 'videos' ? '▶' : '🎬';
+          card.insertBefore(ph, card.firstChild);
+        }
+
         function render() {
           var slice = filtered.slice(shown, shown + PAGE);
           slice.forEach(function (item) {
             var card = document.createElement('a');
             card.className = 'card';
             card.href = 'javascript:void 0';
-            var img = document.createElement('img');
-            img.loading = 'lazy';
-            img.src = coverOf(item);
-            img.alt = item.title;
-            img.onerror = function () { img.style.display = 'none'; };
-            card.appendChild(img);
+            // 视频没有封面图（库里不生成截图），跟电脑端一样直接用 <video> 首帧当封面
+            if (item.category === 'videos') {
+              var vid = document.createElement('video');
+              vid.muted = true; vid.playsInline = true; vid.preload = 'metadata';
+              vid.setAttribute('muted', ''); vid.setAttribute('playsinline', '');
+              // #t=0.5 让浏览器跳到半秒处，避免纯黑开场帧
+              vid.src = q('/media?c=videos&id=' + encodeURIComponent(item.id) + '&n=0') + '#t=0.5';
+              vid.onerror = function () { showPlaceholder(card, item, vid); };
+              card.appendChild(vid);
+            } else {
+              var img = document.createElement('img');
+              img.loading = 'lazy';
+              img.src = coverOf(item);
+              img.alt = item.title;
+              img.onerror = function () { showPlaceholder(card, item, img); };
+              card.appendChild(img);
+            }
             if (item.rating > 0) {
               var badge = document.createElement('span');
               badge.className = 'badge' + (item.rating === 1 ? ' r15' : '');
