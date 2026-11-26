@@ -208,6 +208,21 @@
           return q('/api/cover?c=' + item.category + '&id=' + encodeURIComponent(item.id));
         }
 
+        // 视频封面按需加载：进入视口附近才把 src 接上
+        var coverObserver = 'IntersectionObserver' in window
+          ? new IntersectionObserver(function (entries) {
+              entries.forEach(function (entry) {
+                if (!entry.isIntersecting) return;
+                var node = entry.target;
+                if (node.dataset.src) {
+                  node.src = node.dataset.src;
+                  node.removeAttribute('data-src');
+                }
+                coverObserver.unobserve(node);
+              });
+            }, { rootMargin: '300px' })
+          : null;
+
         // 封面拿不到时不要留一块白：给个能点的占位块
         function showPlaceholder(card, item, node) {
           if (node && node.parentNode) node.parentNode.removeChild(node);
@@ -230,9 +245,17 @@
               vid.muted = true; vid.playsInline = true; vid.preload = 'metadata';
               vid.setAttribute('muted', ''); vid.setAttribute('playsinline', '');
               // #t=0.5 让浏览器跳到半秒处，避免纯黑开场帧
-              vid.src = q('/media?c=videos&id=' + encodeURIComponent(item.id) + '&n=0') + '#t=0.5';
+              var vsrc = q('/media?c=videos&id=' + encodeURIComponent(item.id) + '&n=0') + '#t=0.5';
               vid.onerror = function () { showPlaceholder(card, item, vid); };
-              card.appendChild(vid);
+              // 一屏几十个卡片同时拉视频头太重，滚到附近再加载
+              if (coverObserver) {
+                vid.dataset.src = vsrc;
+                card.appendChild(vid);
+                coverObserver.observe(vid);
+              } else {
+                vid.src = vsrc;
+                card.appendChild(vid);
+              }
             } else {
               var img = document.createElement('img');
               img.loading = 'lazy';
