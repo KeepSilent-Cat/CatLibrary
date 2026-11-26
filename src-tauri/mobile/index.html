@@ -263,6 +263,8 @@
         var novelbar = document.getElementById('novelbar');
         var chapterSelect = document.getElementById('chapterSelect');
         var files = [], cursor = 0, current = null, scrollMode = false;
+        // files = 图片/漫画翻页，novel = 小说章节，report = 报道
+        var viewMode = 'files';
 
         function resetViewer() {
           stage.innerHTML = '';
@@ -271,7 +273,10 @@
           novelbar.hidden = true;
           modeToggle.hidden = true;
           vpos.textContent = '';
+          viewMode = 'files';
           scrollMode = false;
+          prevBtn.textContent = '上一张';
+          nextBtn.textContent = '下一张';
           modeToggle.textContent = '滚动';
           modeToggle.className = '';
         }
@@ -306,7 +311,9 @@
           pager.hidden = false;
           if (!files.length) { stage.innerHTML = '<div class="empty">这个合集还没有可读文件</div>'; return; }
           var file = files[cursor];
-          var url = q('/media?c=' + current.category + '&id=' + encodeURIComponent(current.id) + '&n=' + file.index);
+          var base = '/media?c=' + current.category + '&id=' + encodeURIComponent(current.id) + '&n=' + file.index;
+          // 图片交给服务端缩放：原图几 MB，手机屏根本用不上
+          var url = q(file.isVideo ? base : base + '&w=1800');
           stage.innerHTML = '';
           var node;
           if (file.isVideo) {
@@ -336,7 +343,7 @@
             } else {
               var img = document.createElement('img');
               img.loading = 'lazy';
-              img.src = q('/media?c=comics&id=' + encodeURIComponent(current.id) + '&n=' + file.index);
+              img.src = q('/media?c=comics&id=' + encodeURIComponent(current.id) + '&n=' + file.index + '&w=1200');
               wrap.appendChild(img);
             }
           });
@@ -344,8 +351,14 @@
           vpos.textContent = files.length + ' 页';
         }
 
-        prevBtn.addEventListener('click', function () { if (cursor > 0) { cursor -= 1; showFile(); } });
-        nextBtn.addEventListener('click', function () { if (cursor < files.length - 1) { cursor += 1; showFile(); } });
+        prevBtn.addEventListener('click', function () {
+          if (viewMode === 'novel') { stepChapter(-1); return; }
+          if (cursor > 0) { cursor -= 1; showFile(); }
+        });
+        nextBtn.addEventListener('click', function () {
+          if (viewMode === 'novel') { stepChapter(1); return; }
+          if (cursor < files.length - 1) { cursor += 1; showFile(); }
+        });
         document.getElementById('close').addEventListener('click', function () {
           viewer.classList.remove('on');
           stage.innerHTML = '';
@@ -360,6 +373,19 @@
             .then(function (data) {
               var article = document.createElement('article');
               article.className = 'report';
+              viewMode = 'report';
+              pager.hidden = true;
+              if (data.title) {
+                var head = document.createElement('h1');
+                head.textContent = data.title;
+                article.appendChild(head);
+              }
+              if (data.subtitle) {
+                var subline = document.createElement('div');
+                subline.style.cssText = 'font-size:12px;color:var(--muted);margin:-6px 0 16px';
+                subline.textContent = data.subtitle;
+                article.appendChild(subline);
+              }
               (data.blocks || []).forEach(function (block) {
                 var node;
                 if (block.type === 'h1') { node = document.createElement('h1'); node.textContent = block.text; }
@@ -367,12 +393,14 @@
                 else if (block.type === 'quote') { node = document.createElement('blockquote'); node.textContent = block.text; }
                 else if (block.type === 'divider') { node = document.createElement('hr'); }
                 else if (block.type === 'image' && block.url) {
-                  node = document.createElement('img'); node.loading = 'lazy'; node.src = q(block.url);
+                  // 服务端已把 token 拼进 url，并且走 /img 缩放，别再重复加 t=
+                  node = document.createElement('img');
+                  node.loading = 'lazy'; node.decoding = 'async'; node.src = block.url;
                 } else if (block.type === 'video' && block.url) {
                   node = document.createElement('video'); node.controls = true; node.playsInline = true;
-                  node.preload = 'metadata'; node.src = q(block.url);
+                  node.preload = 'metadata'; node.src = block.url;
                 } else if (block.type === 'audio' && block.url) {
-                  node = document.createElement('audio'); node.controls = true; node.src = q(block.url);
+                  node = document.createElement('audio'); node.controls = true; node.src = block.url;
                 } else {
                   node = document.createElement('p'); node.textContent = block.text || '';
                 }
@@ -392,49 +420,109 @@
         }
 
         /* ------- 小说 ------- */
+        var novelState = { file: 0, index: 0, total: 0, chapters: [] };
+
+        function novelProgressKey(id) { return 'catlib-novel:' + id; }
+
+        function readNovelProgress(id) {
+          try {
+            var raw = localStorage.getItem(novelProgressKey(id));
+            if (!raw) return {};
+            return JSON.parse(raw) || {};
+          } catch (e) { return {}; }
+        }
+
+        function saveNovelProgress(id, file, chapter) {
+          try { localStorage.setItem(novelProgressKey(id), JSON.stringify({ file: file, chapter: chapter })); } catch (e) {}
+        }
+
         function openNovel(item) {
           stage.style.display = 'block';
           novelbar.hidden = false;
+          chapterSelect.innerHTML = '';
           stage.innerHTML = '<div class="empty">正在加载目录…</div>';
           fetch(q('/api/list?c=novels&id=' + encodeURIComponent(item.id)))
             .then(function (res) { return res.json(); })
             .then(function (list) {
-              chapterSelect.innerHTML = '';
-              list.forEach(function (file) {
-                var option = document.createElement('option');
-                option.value = String(file.index);
-                option.textContent = file.name;
-                chapterSelect.appendChild(option);
-              });
-              chapterSelect.onchange = function () { loadChapter(current.id, Number(chapterSelect.value)); };
-              if (!list.length) { stage.innerHTML = '<div class="empty">这本小说还没有章节</div>'; return; }
-              loadChapter(current.id, 0);
+              if (!list || !list.length) { stage.innerHTML = '<div class="empty">这本小说还没有正文</div>'; return; }
+              var saved = readNovelProgress(item.id);
+              var fileIndex = Math.min(Math.max(Number(saved.file || 0), 0), list.length - 1);
+              return loadNovelIndex(item.id, fileIndex, Number(saved.chapter || 0));
             })
             .catch(function () { stage.innerHTML = '<div class="empty">目录读取失败</div>'; });
         }
 
-        function loadChapter(id, index) {
-          stage.innerHTML = '<div class="empty">正在读取正文…</div>';
-          fetch(q('/api/novel?c=novels&id=' + encodeURIComponent(id) + '&n=' + index))
+        // 先拿章节标题列表（一本书只有一个 txt，但章节要能选）
+        function loadNovelIndex(id, fileIndex, chapterIndex) {
+          return fetch(q('/api/novel?c=novels&id=' + encodeURIComponent(id) + '&n=' + fileIndex))
             .then(function (res) { return res.json(); })
             .then(function (data) {
+              if (!data || !data.chapters || !data.chapters.length) {
+                stage.innerHTML = '<div class="empty">' + esc((data && data.error) || '章节目录读取失败') + '</div>';
+                return;
+              }
+              chapterSelect.innerHTML = '';
+              data.chapters.forEach(function (chapter) {
+                var option = document.createElement('option');
+                option.value = String(chapter.i);
+                option.textContent = chapter.title;
+                chapterSelect.appendChild(option);
+              });
+              chapterSelect.onchange = function () {
+                loadChapter(id, novelState.file, Number(chapterSelect.value));
+              };
+              var target = Math.min(Math.max(chapterIndex, 0), data.chapters.length - 1);
+              return loadChapter(id, fileIndex, target);
+            });
+        }
+
+        function loadChapter(id, fileIndex, chapterIndex) {
+          stage.innerHTML = '<div class="empty">正在读取正文…</div>';
+          return fetch(q('/api/novel?c=novels&id=' + encodeURIComponent(id) + '&n=' + fileIndex + '&ch=' + chapterIndex))
+            .then(function (res) { return res.json(); })
+            .then(function (data) {
+              if (!data || data.text === undefined) {
+                stage.innerHTML = '<div class="empty">' + esc((data && data.error) || '章节读取失败') + '</div>';
+                return;
+              }
+              viewMode = 'novel';
+              novelState.file = data.file;
+              novelState.index = data.i;
+              novelState.total = data.total;
+              chapterSelect.value = String(data.i);
+
               var article = document.createElement('article');
               article.className = 'novel';
               var heading = document.createElement('h2');
-              heading.textContent = data.name || '正文';
+              heading.textContent = data.title || '正文';
               article.appendChild(heading);
-              var paragraphs = String(data.text || '').split(/\n{1,}/);
-              paragraphs.forEach(function (line) {
+              // 中文小说一段一行，保留段落但去掉行首缩进空格
+              String(data.text || '').split(/\r?\n/).forEach(function (line) {
                 if (!line.trim()) return;
                 var p = document.createElement('p');
-                p.textContent = line;
+                p.textContent = line.replace(/^[\s\u3000]+/, '');
                 article.appendChild(p);
               });
               stage.innerHTML = '';
               stage.appendChild(article);
               stage.scrollTop = 0;
+
+              pager.hidden = false;
+              prevBtn.textContent = '上一章';
+              nextBtn.textContent = '下一章';
+              prevBtn.disabled = data.i <= 0;
+              nextBtn.disabled = data.i >= data.total - 1;
+              vpos.textContent = (data.i + 1) + ' / ' + data.total;
+              saveNovelProgress(id, data.file, data.i);
             })
             .catch(function () { stage.innerHTML = '<div class="empty">章节读取失败</div>'; });
+        }
+
+        function stepChapter(delta) {
+          var target = novelState.index + delta;
+          if (target >= 0 && target < novelState.total) {
+            loadChapter(current.id, novelState.file, target);
+          }
         }
 
         /* ------- 初始化 ------- */

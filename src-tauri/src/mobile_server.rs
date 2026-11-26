@@ -97,7 +97,12 @@ fn item_allowed(filter: &FilterState, category: &str, item_id: &str) -> bool {
 
 /// 路径是否位于允许访问的条目目录内（/file 与 /thumb 用）
 fn path_allowed(filter: &FilterState, root: &Path, path: &Path) -> bool {
-  let Ok(relative) = path.strip_prefix(root) else {
+  // path 来自 resolve_inside_root，已经 canonicalize 成 `\\?\D:\...` 形式，
+  // 而 root 还是原始写法 `D:\...`。直接 strip_prefix 会因为前缀不同而失败，
+  // 结果就是报道里的图片和视频全部 404。两边先归一化再比较。
+  let normalized_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+  let normalized_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+  let Ok(relative) = normalized_path.strip_prefix(&normalized_root) else {
     return false;
   };
   let parts: Vec<&str> = relative
@@ -400,6 +405,7 @@ fn handle_connection(
     "/media" => serve_media(&mut stream, root, &request),
     "/file" => serve_arbitrary(&mut stream, root, &request, &filter),
     "/thumb" => serve_any_thumb(&mut stream, root, &request, &filter),
+    "/img" => serve_scaled_image(&mut stream, root, &request, &filter),
     "/api/report" => serve_report_json(&mut stream, root, &request, token),
     "/api/novel" => serve_novel_text(&mut stream, root, &request),
     _ => respond_text(&mut stream, 404, "not found"),
@@ -530,11 +536,27 @@ fn status_text(status: u16) -> &'static str {
 fn category_files(root: &Path, category: &str, item_id: &str) -> Vec<PathBuf> {
   let dir = root.join(category).join(item_id).join("source");
   if category == "comics" {
-    // 漫画是 source/ch01、ch02… 的多层结构，按路径排序即为阅读顺序
-    return list_files_recursive(&dir);
+    // 漫画是 source/ch01、ch02… 的多层结构，按路径排序即为阅读顺序。
+    // 只留图片/视频：source 里可能混进说明文件，塞进阅读器就是白页。
+    return list_files_recursive(&dir)
+      .into_iter()
+      .filter(|path| has_extension(path, IMAGE_EXTENSIONS) || has_extension(path, VIDEO_EXTENSIONS))
+      .collect();
   }
-  list_source_files(&dir)
+  let files = list_source_files(&dir);
+  if category == "novels" {
+    // 小说目录里还有 auto-ingest 生成的 intro.json（简介），
+    // 按文件名排序它会排在中文书名前面，被当成"唯一章节"，整本书只剩一章。
+    return files
+      .into_iter()
+      .filter(|path| has_extension(path, TEXT_DOCUMENT_EXTENSIONS))
+      .collect();
+  }
+  files
 }
+
+/// 能当正文读的纯文本格式
+const TEXT_DOCUMENT_EXTENSIONS: &[&str] = &["txt", "md", "markdown"];
 
 /// 递归列出目录下所有文件，按完整路径排序（保证 ch01 → ch02 → … 的顺序）
 fn list_files_recursive(dir: &Path) -> Vec<PathBuf> {
@@ -711,7 +733,7 @@ fn build_index(root: &Path, app: &tauri::AppHandle, filter: &FilterState) -> Res
             .and_then(|item| item.get("path"))
             .and_then(|item| item.as_str());
           if let Some(raw) = raw {
-            if let Some(url) = media_url_from_block(raw, "") {
+            if let Some(url) = media_url_from_block(raw, "", false) {
               cover_url = Some(url.replace("/file?", "/thumb?").replace("&t=&", "&"));
             }
           }
@@ -788,6 +810,17 @@ fn serve_media(
   let Some(path) = files.get(index).cloned() else {
     return respond_text(stream, 404, "文件不存在");
   };
+
+  // 带 w= 参数时，图片先缩放再发（漫画整本几百页，原图直出手机扛不住）
+  if let Some(width) = query_value(&request.query, "w").and_then(|value| value.parse::<u32>().ok()) {
+    if has_extension(&path, IMAGE_EXTENSIONS) {
+      let width = width.clamp(320, 2400);
+      if let Ok(bytes) = scaled_image_for(root, &path, width) {
+        return respond_bytes(stream, 200, "image/jpeg", &bytes, None);
+      }
+    }
+  }
+
   let Ok(mut file) = fs::File::open(&path) else {
     return respond_text(stream, 404, "文件打不开");
   };
@@ -950,6 +983,159 @@ mod tests {
     assert_eq!(body.len(), 10);
     assert!(headers.contains("Accept-Ranges: bytes"));
   }
+
+  fn novel_sample() -> String {
+    let filler = "这是一段用来撑长度的正文。".repeat(200);
+    let mut text = String::new();
+    for index in 1..=4 {
+      text.push_str(&format!("第{index}章 测试章节{index}\n"));
+      for _ in 0..6 {
+        text.push_str(&filler);
+        text.push('\n');
+      }
+    }
+    text
+  }
+
+  #[test]
+  fn splits_novel_into_chapters() {
+    let text = novel_sample();
+    let chapters = split_novel_chapters(&text);
+    assert_eq!(chapters.len(), 4, "应识别出 4 章");
+    assert!(chapters[0].0.contains("第1章"));
+    assert_eq!(chapters[0].1, 0);
+    assert!(chapters[1].1 > chapters[0].1);
+    let short = split_novel_chapters("很短的一篇");
+    assert_eq!(short.len(), 1, "短文本不该被切碎");
+  }
+
+  #[test]
+  fn chapter_heading_accepts_chinese_and_arabic_numbers() {
+    assert!(chapter_heading("第1章 开局").is_some());
+    assert!(chapter_heading("第一百二十三回 大结局").is_some());
+    assert!(chapter_heading("第一章").is_some());
+    assert!(chapter_heading("第 1 章 空格").is_none());
+    assert!(chapter_heading("他说：第1章不错").is_none());
+    assert!(chapter_heading("").is_none());
+  }
+
+  /// 报道里的图片/视频曾经全部 404：resolve_inside_root 返回 `\\?\D:\...` 规范化路径，
+  /// 而 path_allowed 拿它跟原始 root 做 strip_prefix，前缀不一致直接判否。
+  #[test]
+  fn serves_report_media_and_novel_chapters() {
+    let root = temp_root();
+
+    let report_dir = root.join("reports").join("rep_1");
+    let media_dir = report_dir.join("source").join("素材");
+    fs::create_dir_all(&media_dir).expect("report dir");
+    let image_path = media_dir.join("01.jpg");
+    fs::write(&image_path, vec![3u8; 64]).expect("image");
+    let payload = serde_json::json!({
+      "title": "测试报道",
+      "blocks": [
+        { "type": "text", "text": "正文" },
+        { "type": "image", "media": { "path": image_path.to_string_lossy() } }
+      ]
+    });
+    fs::write(report_dir.join("report.json"), payload.to_string()).expect("report json");
+
+    let novel_dir = root.join("novels").join("novel_1").join("source");
+    fs::create_dir_all(&novel_dir).expect("novel dir");
+    fs::write(novel_dir.join("book.txt"), novel_sample()).expect("novel text");
+    // auto-ingest 会往 source 里写 intro.json，按文件名排序它排在最前，
+    // 曾经因此被当成"唯一章节"，整本书只剩一章。
+    fs::write(novel_dir.join("intro.json"), r#"{"title":"简介"}"#).expect("intro json");
+
+    let mut reports = HashMap::new();
+    reports.insert("rep_1".to_string(), 0u8);
+    set_filter(2, HashMap::new(), reports);
+
+    let (addr, stop) = spawn_server(root, "secret");
+
+    let (status, _, body) = raw_request(addr, "/api/report?t=secret&id=rep_1", "");
+    assert_eq!(status, 200);
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("report json");
+    let url = value["blocks"][1]["url"].as_str().expect("image url");
+    assert!(url.starts_with("/img?"), "图片应走缩放接口，实际是 {url}");
+
+    let (media_status, _, media_body) = raw_request(addr, url, "");
+    assert_eq!(media_status, 200, "报道图片必须能取到（曾因路径归一化 404）");
+    assert!(!media_body.is_empty());
+
+    let (list_status, _, list_body) =
+      raw_request(addr, "/api/novel?t=secret&c=novels&id=novel_1", "");
+    assert_eq!(list_status, 200);
+    let list: serde_json::Value = serde_json::from_slice(&list_body).expect("novel list");
+    assert_eq!(list["total"], 4);
+    assert_eq!(list["chapters"].as_array().expect("chapters").len(), 4);
+
+    let (chapter_status, _, chapter_body) =
+      raw_request(addr, "/api/novel?t=secret&c=novels&id=novel_1&ch=1", "");
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(chapter_status, 200);
+    let chapter: serde_json::Value = serde_json::from_slice(&chapter_body).expect("chapter");
+    assert_eq!(chapter["i"], 1);
+    assert!(chapter["title"].as_str().expect("title").contains("第2章"));
+    assert!(chapter["text"].as_str().expect("text").contains("测试章节2"));
+  }
+
+  /// 真实库冒烟测试（默认跳过）：需要本机存在 D:\CatLibrary\library。
+  /// 用 `cargo test --release real_library_smoke -- --ignored` 手动跑。
+  #[test]
+  #[ignore]
+  fn real_library_smoke() {
+    let root = PathBuf::from(r"D:\CatLibrary\library");
+    if !root.is_dir() {
+      return;
+    }
+    set_filter(2, HashMap::new(), HashMap::new());
+    let (addr, stop) = spawn_server(root.clone(), "smoke");
+
+    // 小说：真实 txt 能不能切出章节
+    let (status, _, body) = raw_request(addr, "/api/novel?t=smoke&c=novels&id=novel_1", "");
+    assert_eq!(status, 200, "小说目录接口");
+    let list: serde_json::Value = serde_json::from_slice(&body).expect("novel list json");
+    let total = list["total"].as_u64().unwrap_or(0);
+    assert!(total > 100, "《怪谈游戏设计师》应切成很多章，实际 {total}");
+
+    let (chapter_status, _, chapter_body) =
+      raw_request(addr, "/api/novel?t=smoke&c=novels&id=novel_1&ch=5", "");
+    assert_eq!(chapter_status, 200);
+    let chapter: serde_json::Value = serde_json::from_slice(&chapter_body).expect("chapter json");
+    let text = chapter["text"].as_str().unwrap_or("");
+    assert!(!text.is_empty(), "第 6 章正文不应为空");
+    assert!(text.chars().count() < 60_000, "单章不应是整本书");
+
+    // 报道：真实 report.json 里的图片能不能取到
+    let mut reports_dir = root.join("reports");
+    if let Ok(entries) = fs::read_dir(&reports_dir) {
+      for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().to_string();
+        let (report_status, _, report_body) =
+          raw_request(addr, &format!("/api/report?t=smoke&id={id}"), "");
+        if report_status != 200 {
+          continue;
+        }
+        let value: serde_json::Value = serde_json::from_slice(&report_body).expect("report json");
+        let Some(blocks) = value["blocks"].as_array() else { continue };
+        let image_url = blocks.iter().find_map(|block| {
+          if block["type"] == "image" {
+            block["url"].as_str().map(str::to_string)
+          } else {
+            None
+          }
+        });
+        let Some(image_url) = image_url else { continue };
+        let (image_status, image_headers, image_body) = raw_request(addr, &image_url, "");
+        assert_eq!(image_status, 200, "报道图片必须可访问：{image_url}");
+        assert!(image_headers.contains("image/jpeg"), "应返回图片：{image_headers}");
+        assert!(!image_body.is_empty());
+        break;
+      }
+    }
+    let _ = reports_dir;
+    stop.store(true, Ordering::Relaxed);
+  }
 }
 
 /* ---------------- 报道 / 小说 / 任意文件 ---------------- */
@@ -983,8 +1169,9 @@ fn encode_component(value: &str) -> String {
   out
 }
 
-/// 把 report.json 里的 asset URL 或绝对路径，转成手机端可用的 /file 链接
-fn media_url_from_block(raw: &str, token: &str) -> Option<String> {
+/// 把 report.json 里的 asset URL 或绝对路径，转成手机端可用的链接。
+/// 图片走 /img 缩放（原图动辄几 MB），视频和音频仍走 /file 流式播放。
+fn media_url_from_block(raw: &str, token: &str, scaled: bool) -> Option<String> {
   let marker = "http://asset.localhost/";
   let path = if let Some(rest) = raw.strip_prefix(marker) {
     percent_decode(rest)
@@ -993,7 +1180,14 @@ fn media_url_from_block(raw: &str, token: &str) -> Option<String> {
   } else {
     return None;
   };
-  Some(format!("/file?t={token}&p={}", encode_component(&path)))
+  if scaled {
+    Some(format!(
+      "/img?t={token}&w=1400&p={}",
+      encode_component(&path)
+    ))
+  } else {
+    Some(format!("/file?t={token}&p={}", encode_component(&path)))
+  }
 }
 
 fn serve_report_json(
@@ -1026,7 +1220,7 @@ fn serve_report_json(
       let url = media
         .and_then(|item| item.get("path"))
         .and_then(|item| item.as_str())
-        .and_then(|raw| media_url_from_block(raw, token));
+        .and_then(|raw| media_url_from_block(raw, token, block_type == "image"));
       let title = media
         .and_then(|item| item.get("title"))
         .and_then(|item| item.as_str())
@@ -1057,29 +1251,72 @@ fn serve_report_json(
 }
 
 /// 小说正文：按章节文件读取，自动识别 UTF-8 / UTF-16 / GBK
+///
+/// 返回两种形态：
+/// - 不带 `ch`：返回这一章的目录（章节标题列表），手机上先拿到目录再按需取正文
+/// - 带 `ch`：只返回该章正文
+///
+/// 一本 txt 动辄两三百万字，整本推给手机既慢又没法排版，所以这里在服务端切章。
 fn serve_novel_text(stream: &mut TcpStream, root: &Path, request: &Request) -> std::io::Result<()> {
   let category = query_value(&request.query, "c").unwrap_or_else(|| "novels".to_string());
   let Some(item_id) = query_value(&request.query, "id") else {
     return respond_text(stream, 400, "缺少条目");
   };
-  let index: usize = query_value(&request.query, "n")
+  let file_index: usize = query_value(&request.query, "n")
     .and_then(|value| value.parse().ok())
     .unwrap_or(0);
   let files = category_files(root, &category, &item_id);
-  let Some(path) = files.get(index) else {
+  let Some(path) = files.get(file_index) else {
     return respond_text(stream, 404, "章节不存在");
   };
-  let Ok(bytes) = fs::read(path) else {
+  let Ok(meta) = fs::metadata(path) else {
     return respond_text(stream, 404, "读不到章节文件");
   };
-  if bytes.len() > 8 * 1024 * 1024 {
-    return respond_text(stream, 413, "这一章太大了（超过 8MB）");
+  if meta.len() > 32 * 1024 * 1024 {
+    return respond_text(stream, 413, "这个文件太大了（超过 32MB）");
   }
-  let text = decode_text(&bytes);
-  let payload = serde_json::json!({
-    "name": path.file_name().and_then(|value| value.to_str()).unwrap_or("章节"),
-    "text": text,
-  });
+
+  let (text, chapters) = match load_novel_chapters(path) {
+    Ok(value) => value,
+    Err(error) => return respond_text(stream, 500, &error),
+  };
+  let file_name = path
+    .file_name()
+    .and_then(|value| value.to_str())
+    .unwrap_or("章节")
+    .to_string();
+
+  let chapter_param = query_value(&request.query, "ch").and_then(|value| value.parse::<usize>().ok());
+  let payload = match chapter_param {
+    None => serde_json::json!({
+      "file": file_index,
+      "fileCount": files.len(),
+      "name": file_name,
+      "total": chapters.len(),
+      "chapters": chapters
+        .iter()
+        .enumerate()
+        .map(|(index, (title, _))| serde_json::json!({ "i": index, "title": title }))
+        .collect::<Vec<_>>(),
+    }),
+    Some(raw_index) => {
+      let index = raw_index.min(chapters.len().saturating_sub(1));
+      let start = chapters[index].1;
+      let end = chapters
+        .get(index + 1)
+        .map(|(_, offset)| *offset)
+        .unwrap_or(text.len());
+      serde_json::json!({
+        "file": file_index,
+        "fileCount": files.len(),
+        "name": file_name,
+        "i": index,
+        "total": chapters.len(),
+        "title": chapters[index].0,
+        "text": &text[start..end],
+      })
+    }
+  };
   respond_bytes(
     stream,
     200,
@@ -1087,6 +1324,163 @@ fn serve_novel_text(stream: &mut TcpStream, root: &Path, request: &Request) -> s
     payload.to_string().as_bytes(),
     None,
   )
+}
+
+const NOVEL_CHUNK_CHARS: usize = 20000;
+const NOVEL_CACHE_LIMIT: usize = 6;
+
+struct NovelCacheEntry {
+  modified: u64,
+  length: u64,
+  text: std::sync::Arc<String>,
+  chapters: Vec<(String, usize)>,
+}
+
+static NOVEL_CACHE: OnceLock<Mutex<HashMap<PathBuf, NovelCacheEntry>>> = OnceLock::new();
+
+fn novel_cache() -> &'static Mutex<HashMap<PathBuf, NovelCacheEntry>> {
+  NOVEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_signature(path: &Path) -> (u64, u64) {
+  let Ok(meta) = fs::metadata(path) else {
+    return (0, 0);
+  };
+  let modified = meta
+    .modified()
+    .ok()
+    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    .map(|value| value.as_secs())
+    .unwrap_or_default();
+  (modified, meta.len())
+}
+
+/// 读取并切章，结果按文件签名缓存，避免每次翻页都重新解码几百万字
+fn load_novel_chapters(
+  path: &Path,
+) -> Result<(std::sync::Arc<String>, Vec<(String, usize)>), String> {
+  let (modified, length) = file_signature(path);
+  if let Ok(guard) = novel_cache().lock() {
+    if let Some(entry) = guard.get(path) {
+      if entry.modified == modified && entry.length == length {
+        return Ok((entry.text.clone(), entry.chapters.clone()));
+      }
+    }
+  }
+
+  let Ok(bytes) = fs::read(path) else {
+    return Err("读不到章节文件".to_string());
+  };
+  let text = std::sync::Arc::new(decode_text(&bytes));
+  let chapters = split_novel_chapters(&text);
+
+  if let Ok(mut guard) = novel_cache().lock() {
+    if guard.len() >= NOVEL_CACHE_LIMIT {
+      guard.clear();
+    }
+    guard.insert(
+      path.to_path_buf(),
+      NovelCacheEntry {
+        modified,
+        length,
+        text: text.clone(),
+        chapters: chapters.clone(),
+      },
+    );
+  }
+  Ok((text, chapters))
+}
+
+/// 按「第X章 / 第X回 / 第X节 / 第X卷」切成章，认不出来就按字数兜底切块
+fn split_novel_chapters(text: &str) -> Vec<(String, usize)> {
+  if text.len() <= NOVEL_CHUNK_CHARS * 2 {
+    return vec![("正文".to_string(), 0)];
+  }
+
+  let mut marks: Vec<(String, usize)> = Vec::new();
+  let mut offset = 0usize;
+  for line in text.split_inclusive('\n') {
+    let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+    if let Some(title) = chapter_heading(trimmed) {
+      marks.push((title.to_string(), offset));
+    }
+    offset += line.len();
+  }
+
+  if marks.len() < 3 {
+    let mut chunks: Vec<(String, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+      let mut end = (start + NOVEL_CHUNK_CHARS).min(text.len());
+      while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+      }
+      chunks.push((format!("第 {} 段", chunks.len() + 1), start));
+      start = end;
+    }
+    if chunks.is_empty() {
+      chunks.push(("正文".to_string(), 0));
+    }
+    return chunks;
+  }
+
+  let mut chapters: Vec<(String, usize)> = Vec::new();
+  if marks[0].1 > 0 {
+    let head = text[..marks[0].1].trim();
+    if !head.is_empty() {
+      chapters.push(("开头".to_string(), 0));
+    }
+  }
+  chapters.extend(marks);
+  chapters
+}
+
+/// 判断一行是不是章节标题，是就返回整行
+fn chapter_heading(line: &str) -> Option<&str> {
+  if line.is_empty() || line.chars().count() > 50 {
+    return None;
+  }
+  let mut chars = line.chars().peekable();
+  if chars.next()? != '第' {
+    return None;
+  }
+  let mut digits = 0usize;
+  while let Some(&ch) = chars.peek() {
+    let is_number = matches!(
+      ch,
+      '0'..='9'
+        | '零'
+        | '一'
+        | '二'
+        | '三'
+        | '四'
+        | '五'
+        | '六'
+        | '七'
+        | '八'
+        | '九'
+        | '十'
+        | '百'
+        | '千'
+        | '万'
+        | '两'
+    );
+    if !is_number {
+      break;
+    }
+    chars.next();
+    digits += 1;
+    if digits > 12 {
+      return None;
+    }
+  }
+  if digits == 0 {
+    return None;
+  }
+  match chars.next() {
+    Some('章') | Some('回') | Some('节') | Some('卷') => Some(line),
+    _ => None,
+  }
 }
 
 /// 按扩展名解码文本：BOM / UTF-16 / GB18030 都试一遍
@@ -1146,6 +1540,71 @@ fn serve_any_thumb(
     Ok(bytes) => respond_bytes(stream, 200, "image/jpeg", &bytes, None),
     Err(error) => respond_text(stream, 500, &error),
   }
+}
+
+/// 报道图片 / 漫画页的显示用图：按宽度缩放后再给手机。
+/// 报道里的原图动辄几 MB，几十张一次性拉取就是"加载半天"的根源。
+fn serve_scaled_image(
+  stream: &mut TcpStream,
+  root: &Path,
+  request: &Request,
+  filter: &FilterState,
+) -> std::io::Result<()> {
+  let Some(raw) = query_value(&request.query, "p") else {
+    return respond_text(stream, 400, "缺少路径");
+  };
+  let Ok(path) = resolve_inside_root(root, &raw) else {
+    return respond_text(stream, 404, "文件不存在");
+  };
+  if !path_allowed(filter, root, &path) {
+    return respond_text(stream, 404, "该内容不在当前显示范围");
+  }
+  let width: u32 = query_value(&request.query, "w")
+    .and_then(|value| value.parse().ok())
+    .unwrap_or(1400)
+    .clamp(320, 2400);
+  if !has_extension(&path, IMAGE_EXTENSIONS) {
+    return serve_file(stream, &path, request.range);
+  }
+  match scaled_image_for(root, &path, width) {
+    Ok(bytes) => respond_bytes(stream, 200, "image/jpeg", &bytes, None),
+    Err(_) => serve_file(stream, &path, request.range),
+  }
+}
+
+fn scaled_image_for(root: &Path, source: &Path, max_width: u32) -> Result<Vec<u8>, String> {
+  let (modified, length) = file_signature(source);
+  let mut hasher = Sha256::new();
+  hasher.update(source.to_string_lossy().as_bytes());
+  hasher.update(modified.to_le_bytes());
+  hasher.update(length.to_le_bytes());
+  hasher.update(max_width.to_le_bytes());
+  let cache_key: String = hasher.finalize()[..12]
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let cache_dir = thumb_cache_dir(root);
+  let cache_path = cache_dir.join(format!("w{max_width}-{cache_key}.jpg"));
+  if let Ok(bytes) = fs::read(&cache_path) {
+    return Ok(bytes);
+  }
+
+  let image = image::open(source).map_err(|error| error.to_string())?;
+  let resized = if image.width() > max_width {
+    image.thumbnail(max_width, u32::MAX)
+  } else {
+    image
+  };
+  let rgb = resized.to_rgb8();
+  let mut buffer = std::io::Cursor::new(Vec::new());
+  let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 82);
+  encoder
+    .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+    .map_err(|error| error.to_string())?;
+  let bytes = buffer.into_inner();
+  let _ = fs::create_dir_all(&cache_dir);
+  let _ = fs::write(&cache_path, &bytes);
+  Ok(bytes)
 }
 
 fn serve_file(
