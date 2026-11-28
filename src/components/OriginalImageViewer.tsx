@@ -303,6 +303,9 @@ export default function OriginalImageViewer({
             <button
               type="button"
               title="上一张（←）"
+              // 两侧按钮在可拖拽容器内：必须拦下 pointerdown，否则容器会 setPointerCapture，
+              // 指针抬起被重定向到容器，按钮的 click 不会触发。
+              onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => {
                 event.stopPropagation();
                 goPrev();
@@ -314,6 +317,7 @@ export default function OriginalImageViewer({
             <button
               type="button"
               title="下一张（→）"
+              onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => {
                 event.stopPropagation();
                 goNext();

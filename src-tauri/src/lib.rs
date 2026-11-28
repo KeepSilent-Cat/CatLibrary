@@ -3687,8 +3687,12 @@ fn other_instance_running() -> bool {
 /// WebView2 会以 `ERROR_BUSY` 失败——所以先把这两件事记进日志。
 #[cfg(windows)]
 fn log_process_environment() {
+  use std::os::windows::process::CommandExt;
+  // CREATE_NO_WINDOW：GUI 进程 spawn 控制台程序（cmd.exe）时，避免弹出控制台窗口。
+  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
   match std::process::Command::new("cmd.exe")
     .args(["/c", "exit"])
+    .creation_flags(CREATE_NO_WINDOW)
     .spawn()
   {
     Ok(mut child) => {
