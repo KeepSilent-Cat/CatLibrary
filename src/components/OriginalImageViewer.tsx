@@ -1,12 +1,16 @@
-import { Maximize2, Scan, X, ZoomIn, ZoomOut } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Maximize2, Scan, X, ZoomIn, ZoomOut } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 
 interface OriginalImageViewerProps {
   open: boolean;
-  /** 原图地址（必须传原图，不要传缩略图） */
+  /** 单张原图地址（与 images 二选一，必须传原图，不要传缩略图） */
   src?: string;
+  /** 图片组：传入整组原图地址，可在查看器内前后翻页 */
+  images?: string[];
+  /** 打开时定位到第几张（配合 images 使用） */
+  initialIndex?: number;
   title?: string;
   onClose: () => void;
 }
@@ -20,11 +24,13 @@ function clampScale(value: number) {
 
 /**
  * 全屏原图查看器：铺满窗口显示未经压缩的原图，支持滚轮缩放、拖拽平移、
- * 一键 1:1（按原始像素显示）与适应屏幕。ESC 关闭。
+ * 一键 1:1（按原始像素显示）与适应屏幕。传入 images 时支持左右翻页。ESC 关闭。
  */
 export default function OriginalImageViewer({
   open,
   src,
+  images,
+  initialIndex = 0,
   title,
   onClose,
 }: OriginalImageViewerProps) {
@@ -43,17 +49,45 @@ export default function OriginalImageViewer({
     originY: number;
   } | null>(null);
 
+  // 统一成帧列表：优先用整组图片，否则退化为单张
+  const frames = useMemo(
+    () => (images && images.length > 0 ? images : src ? [src] : []),
+    [images, src],
+  );
+
+  const [index, setIndex] = useState(0);
+
   const reset = useCallback(() => {
     setScale(1);
     setOffset({ x: 0, y: 0 });
   }, []);
+
+  const clampIndex = useCallback(
+    (value: number) => Math.min(Math.max(value, 0), Math.max(frames.length - 1, 0)),
+    [frames.length],
+  );
+
+  const goPrev = useCallback(() => {
+    setIndex((current) => (frames.length <= 1 ? 0 : current <= 0 ? frames.length - 1 : current - 1));
+  }, [frames.length]);
+
+  const goNext = useCallback(() => {
+    setIndex((current) => (frames.length <= 1 ? 0 : current >= frames.length - 1 ? 0 : current + 1));
+  }, [frames.length]);
+
+  // 每次打开时定位到指定张，避免沿用上一组的页码
+  useEffect(() => {
+    if (open) {
+      setIndex(clampIndex(initialIndex));
+    }
+  }, [open, initialIndex, clampIndex]);
 
   // 每次打开或换图都回到适应屏幕，避免沿用上一张的缩放位置
   useEffect(() => {
     if (open) {
       reset();
     }
-  }, [open, src, reset]);
+  }, [open, index, reset]);
 
   useEffect(() => {
     if (!open) {
@@ -70,12 +104,18 @@ export default function OriginalImageViewer({
         setScale((current) => clampScale(current / 1.25));
       } else if (event.key === "0") {
         reset();
+      } else if (event.key === "ArrowLeft" && frames.length > 1) {
+        event.preventDefault();
+        goPrev();
+      } else if (event.key === "ArrowRight" && frames.length > 1) {
+        event.preventDefault();
+        goNext();
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose, reset]);
+  }, [open, onClose, reset, frames.length, goPrev, goNext]);
 
   // React 的 onWheel 是被动监听，无法阻止页面滚动，这里手动挂非被动监听
   useEffect(() => {
@@ -93,9 +133,11 @@ export default function OriginalImageViewer({
     return () => element.removeEventListener("wheel", handleWheel);
   }, [open]);
 
-  if (!open || !src) {
+  if (!open || frames.length === 0) {
     return null;
   }
+
+  const currentSrc = frames[clampIndex(index)];
 
   // 1:1 = 让图片按原始像素显示：原图宽 / 当前布局宽（offsetWidth 不含 transform）
   const showActualSize = () => {
@@ -145,6 +187,9 @@ export default function OriginalImageViewer({
     }
   };
 
+  const navBtn =
+    "inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/16 bg-white/6 text-white/76 transition hover:bg-white/14 hover:text-white";
+
   return createPortal(
     <div
       role="dialog"
@@ -163,10 +208,22 @@ export default function OriginalImageViewer({
             原图
             {natural ? ` · ${natural.width} × ${natural.height}` : ""}
             {` · ${Math.round(scale * 100)}%`}
+            {frames.length > 1 ? ` · ${clampIndex(index) + 1} / ${frames.length}` : ""}
           </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {frames.length > 1 ? (
+            <>
+              <button type="button" title="上一张（←）" onClick={goPrev} className={navBtn}>
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button type="button" title="下一张（→）" onClick={goNext} className={navBtn}>
+                <ChevronRight className="h-4 w-4" />
+              </button>
+              <span className="mx-1 h-5 w-px bg-white/15" />
+            </>
+          ) : null}
           <button
             type="button"
             title="缩小"
@@ -226,7 +283,7 @@ export default function OriginalImageViewer({
       >
         <img
           ref={imageRef}
-          src={src}
+          src={currentSrc}
           alt={title ?? ""}
           draggable={false}
           onLoad={(event) =>
@@ -240,6 +297,33 @@ export default function OriginalImageViewer({
           }}
           className="pointer-events-none absolute left-1/2 top-1/2 max-h-full max-w-full object-contain"
         />
+
+        {frames.length > 1 ? (
+          <>
+            <button
+              type="button"
+              title="上一张（←）"
+              onClick={(event) => {
+                event.stopPropagation();
+                goPrev();
+              }}
+              className="absolute left-3 top-1/2 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/16 bg-black/45 text-white/80 transition hover:bg-black/70 hover:text-white"
+            >
+              <ChevronLeft className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="下一张（→）"
+              onClick={(event) => {
+                event.stopPropagation();
+                goNext();
+              }}
+              className="absolute right-3 top-1/2 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/16 bg-black/45 text-white/80 transition hover:bg-black/70 hover:text-white"
+            >
+              <ChevronRight className="h-5 w-5" />
+            </button>
+          </>
+        ) : null}
       </div>
     </div>,
     document.body,

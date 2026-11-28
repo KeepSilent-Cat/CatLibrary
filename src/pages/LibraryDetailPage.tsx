@@ -1833,7 +1833,13 @@ export default function LibraryDetailPage({ category }: { category: CategoryKey 
 
       <OriginalImageViewer
         open={originalOpen}
-        src={currentItem.coverImage}
+        images={
+          currentItem.previewImages.length > 0
+            ? currentItem.previewImages
+            : currentItem.coverImage
+              ? [currentItem.coverImage]
+              : undefined
+        }
         title={currentItem.altName ?? currentItem.title}
         onClose={() => setOriginalOpen(false)}
       />

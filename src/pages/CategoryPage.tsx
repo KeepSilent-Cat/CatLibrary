@@ -372,6 +372,9 @@ export default function CategoryPage({
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // 记录已成功加载过的「分类 + 根目录」标识；同一标识下的再次加载（改分级/重命名/删除后的刷新）
+  // 属于静默刷新，就地更新卡片，不再整块切到加载态，避免肉眼可见的闪烁。
+  const loadedIdentityRef = useRef<string | null>(null);
   const viewKey=resourceRoot+"/"+category+"/"+favoritesOnly;
   const [sortMode, setSortMode] = useState<SortMode>(()=>rememberedSorts.get(viewKey)??"default");
   useEffect(()=>{rememberedSorts.set(viewKey,sortMode);},[viewKey,sortMode]);
@@ -446,7 +449,11 @@ export default function CategoryPage({
   useEffect(() => {
     let cancelled = false;
 
-    setLoading(true);
+    // 分类/根目录变化时才算“换场景”，需要显示加载态；刷新键变化属于静默刷新，保留旧列表。
+    const identity = `${resourceRoot}::${category}`;
+    if (loadedIdentityRef.current !== identity) {
+      setLoading(true);
+    }
     setError(null);
 
     loadLibraryIndex(resourceRoot)
@@ -463,6 +470,7 @@ export default function CategoryPage({
       })
       .finally(() => {
         if (!cancelled) {
+          loadedIdentityRef.current = identity;
           setLoading(false);
         }
       });
@@ -611,19 +619,44 @@ export default function CategoryPage({
     setMenuConfirmDelete(false);
   };
 
-  const quickSetRating = async (item: LibraryItem, rating: number) => {
-    if (menuBusy) {
+  // 右键菜单的作用目标：批量模式下，如果右键的正是已选中项且选中数 > 1，
+  // 则「改分级 / 删除」这类操作批量作用于全部选中项；否则只作用于当前这一项。
+  const cardMenuTargets = useMemo(() => {
+    if (!cardMenu) {
+      return [] as string[];
+    }
+    if (batchMode && batchSelection.length > 1 && batchSelection.includes(cardMenu.item.id)) {
+      return batchSelection;
+    }
+    return [cardMenu.item.id];
+  }, [cardMenu, batchMode, batchSelection]);
+
+  // 目标项已存在的分级集合：只有全部条目分级一致时才在菜单里高亮对应按钮
+  const cardMenuTargetRatings = useMemo(() => {
+    const ratings = new Set<number>();
+    for (const item of items) {
+      if (cardMenuTargets.includes(item.id)) {
+        ratings.add(item.rating);
+      }
+    }
+    return ratings;
+  }, [items, cardMenuTargets]);
+
+  const quickSetRating = async (rating: number) => {
+    const targets = cardMenuTargets;
+    if (menuBusy || targets.length === 0) {
       return;
     }
     setMenuBusy(true);
     try {
       await invoke("bulk_update_metadata", {
         resourceRoot,
-        patches: [{ category, itemId: item.id, rating, addTags: [] }],
+        patches: targets.map((id) => ({ category, itemId: id, rating, addTags: [] })),
       });
       clearLibraryIndexCache(resourceRoot);
       setRefreshKey((key) => key + 1);
-      setSavedToast(`已设为${rating === 0 ? "全年龄" : rating === 1 ? "R15" : "18+"}`);
+      const label = rating === 0 ? "全年龄" : rating === 1 ? "R15" : "18+";
+      setSavedToast(targets.length > 1 ? `已把 ${targets.length} 个条目设为${label}` : `已设为${label}`);
       closeCardMenu();
     } catch (currentError) {
       setSavedToast(currentError instanceof Error ? currentError.message : "修改分级失败");
@@ -632,21 +665,26 @@ export default function CategoryPage({
     }
   };
 
-  const quickDelete = async (item: LibraryItem) => {
+  const quickDelete = async () => {
     if (!menuConfirmDelete) {
       setMenuConfirmDelete(true);
       window.setTimeout(() => setMenuConfirmDelete(false), 4000);
       return;
     }
-    if (menuBusy) {
+    const targets = cardMenuTargets;
+    if (menuBusy || targets.length === 0) {
       return;
     }
     setMenuBusy(true);
     try {
-      await invoke("delete_library_item", { resourceRoot, category, itemId: item.id });
+      for (const id of targets) {
+        await invoke("delete_library_item", { resourceRoot, category, itemId: id });
+      }
       clearLibraryIndexCache(resourceRoot);
       setRefreshKey((key) => key + 1);
-      setSavedToast("已删除");
+      setSavedToast(targets.length > 1 ? `已删除 ${targets.length} 个条目` : "已删除");
+      // 删除后把已删除项从批量选中里摘掉，避免残留不存在的 id
+      setBatchSelection((previous) => previous.filter((id) => !targets.includes(id)));
       closeCardMenu();
     } catch (currentError) {
       setSavedToast(currentError instanceof Error ? currentError.message : "删除失败");
@@ -1312,6 +1350,9 @@ export default function CategoryPage({
             onClick={(event) => event.stopPropagation()}
           >
             <p className="truncate px-2.5 py-1 text-[10px] text-white/35">{cardMenu.item.altName ?? cardMenu.item.title}</p>
+            {cardMenuTargets.length > 1 ? (
+              <p className="px-2.5 pb-1 text-[10px] text-emerald-200/90">作用于已选 {cardMenuTargets.length} 个条目</p>
+            ) : null}
             <div className="my-1 h-px bg-white/10" />
             <p className="px-2.5 pb-1 pt-1 text-[10px] text-white/30">切换分级</p>
             <div className="flex gap-1 px-1.5 pb-1">
@@ -1326,9 +1367,9 @@ export default function CategoryPage({
                   key={value}
                   type="button"
                   disabled={menuBusy}
-                  onClick={() => void quickSetRating(cardMenu.item, value)}
+                  onClick={() => void quickSetRating(value)}
                   className={`flex-1 rounded-[8px] border px-1 py-1 text-[11px] transition disabled:opacity-40 ${
-                    cardMenu.item.rating === value
+                    cardMenuTargetRatings.size === 1 && cardMenuTargetRatings.has(value)
                       ? "border-sky-300/50 bg-sky-300/20 text-sky-50"
                       : "border-white/14 bg-white/6 text-white/70 hover:bg-white/14"
                   }`}
@@ -1373,10 +1414,16 @@ export default function CategoryPage({
             <button
               type="button"
               disabled={menuBusy}
-              onClick={() => void quickDelete(cardMenu.item)}
+              onClick={() => void quickDelete()}
               className="flex w-full items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs text-rose-200 transition hover:bg-rose-300/15 disabled:opacity-40"
             >
-              {menuConfirmDelete ? "再点一次确认删除" : "删除"}
+              {menuConfirmDelete
+                ? cardMenuTargets.length > 1
+                  ? `再点一次确认删除 ${cardMenuTargets.length} 个`
+                  : "再点一次确认删除"
+                : cardMenuTargets.length > 1
+                  ? `删除这 ${cardMenuTargets.length} 个`
+                  : "删除"}
             </button>
           </div>
         </>

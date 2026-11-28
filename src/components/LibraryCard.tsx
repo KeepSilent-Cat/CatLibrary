@@ -418,7 +418,8 @@ export default function LibraryCard({
       )}
       <OriginalImageViewer
         open={originalOpen}
-        src={originalFrames[activeImageIndex] ?? originalFrames[0]}
+        images={originalFrames}
+        initialIndex={activeImageIndex}
         title={item.altName ?? item.title}
         onClose={() => setOriginalOpen(false)}
       />
