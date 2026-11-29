@@ -80,11 +80,13 @@ export default function AddItemsModal({
   const openRef = useRef(open);
   openRef.current = open;
 
-  // 漫画模式：新建一本 / 加入已有漫画；章节号按“列表顺序 + 起始章节号”自动推导
+  // 漫画 / 视频都支持「并入已有条目」：漫画按章节号推导，视频按文件名顺序追加为剧集
   const isComics = category === "comics";
   const isImages = category === "images";
   const isMusic = category === "music";
-  const [comicMode, setComicMode] = useState<"new" | "existing">("new");
+  const isVideos = category === "videos";
+  const canAttachToExisting = isComics || isVideos;
+  const [groupMode, setGroupMode] = useState<"new" | "existing">("new");
   const [startChapter, setStartChapter] = useState(1);
   const [selectedGroupId, setSelectedGroupId] = useState("");
   // 重名提醒：第一次点“确认添加”只是提醒，再点一次才真正继续
@@ -99,7 +101,7 @@ export default function AddItemsModal({
       setError(null);
       setBusy(false);
       setHover(false);
-      setComicMode("new");
+      setGroupMode("new");
       setStartChapter(1);
       setSelectedGroupId("");
       setDuplicateAck(false);
@@ -197,12 +199,12 @@ export default function AddItemsModal({
   const trimmedName = name.trim();
   // 新建漫画时，展示名与已有漫画重名（注意：文件夹名仍会递增为 comic_N，只是标题会撞车）
   const conflictingComic = useMemo(() => {
-    if (!isComics || comicMode !== "new" || trimmedName === "") {
+    if (!isComics || groupMode !== "new" || trimmedName === "") {
       return undefined;
     }
     const key = trimmedName.toLowerCase();
     return existingItems?.find((item) => item.title.trim().toLowerCase() === key);
-  }, [isComics, comicMode, trimmedName, existingItems]);
+  }, [isComics, groupMode, trimmedName, existingItems]);
 
   // 粘贴路径：按行拆分，去掉首尾引号，过滤空行
   const parsePastedPaths = (raw: string): string[] =>
@@ -240,7 +242,7 @@ export default function AddItemsModal({
         setError("起始章节号无效：整批章节号需落在 1-9999 之间");
         return;
       }
-      if (comicMode === "existing" && !selectedGroupId) {
+      if (groupMode === "existing" && !selectedGroupId) {
         setError("请选择要加入的已有漫画");
         return;
       }
@@ -252,6 +254,12 @@ export default function AddItemsModal({
       }
     }
 
+    // 视频：并入已有视频时必须先选择目标
+    if (isVideos && groupMode === "existing" && !selectedGroupId) {
+      setError("请选择要加入的已有视频");
+      return;
+    }
+
     setBusy(true);
     setError(null);
 
@@ -261,7 +269,7 @@ export default function AddItemsModal({
         // 新建模式下首个文件负责建档并返回 groupId，其余文件复用该 groupId。
         const start = Math.floor(startChapter);
         const created: string[] = [];
-        let targetGroup: string | null = comicMode === "existing" ? selectedGroupId : null;
+        let targetGroup: string | null = groupMode === "existing" ? selectedGroupId : null;
 
         for (let index = 0; index < paths.length; index += 1) {
           const path = paths[index];
@@ -289,6 +297,8 @@ export default function AddItemsModal({
           displayName: name.trim() === "" ? null : name.trim(),
           // 默认分级跟随当前显示范围：全年龄→0，R15→1，18+→2
           rating: ratingFilter,
+          // 视频「加入已有视频」：把文件并入该条目，追加为新剧集
+          targetGroupId: isVideos && groupMode === "existing" ? selectedGroupId : null,
         });
         onAdded(created);
       }
@@ -377,6 +387,8 @@ export default function AddItemsModal({
                     ? "把图片拖到这里"
                     : isMusic
                     ? "把音乐文件或专辑文件夹拖到这里"
+                    : isVideos
+                      ? "把视频文件（或整季文件夹）拖到这里"
                       : "把文件或文件夹拖到这里"}
               </span>
               <span className="text-xs text-white/40">也可以直接拖进窗口任意位置</span>
@@ -469,46 +481,48 @@ export default function AddItemsModal({
           </>
         )}
 
-        {/* 漫画：新建 / 加入已有 + 起始章节号 */}
-        {isComics && paths.length > 0 && (
+        {/* 漫画 / 视频：新建 或 并入已有条目 */}
+        {canAttachToExisting && paths.length > 0 && (
           <div className="mt-3 space-y-3">
             <div className="flex items-center gap-1 rounded-full border border-white/14 bg-white/7 p-1">
               <button
                 type="button"
-                onClick={() => setComicMode("new")}
+                onClick={() => setGroupMode("new")}
                 className={cn(
                   "flex-1 rounded-full px-4 py-1.5 text-xs transition",
-                  comicMode === "new"
+                  groupMode === "new"
                     ? "bg-sky-300/22 text-sky-100"
                     : "text-white/62 hover:text-white/88",
                 )}
               >
-                新建漫画
+                {isComics ? "新建漫画" : "新建视频"}
               </button>
               <button
                 type="button"
-                onClick={() => setComicMode("existing")}
+                onClick={() => setGroupMode("existing")}
                 className={cn(
                   "flex-1 rounded-full px-4 py-1.5 text-xs transition",
-                  comicMode === "existing"
+                  groupMode === "existing"
                     ? "bg-sky-300/22 text-sky-100"
                     : "text-white/62 hover:text-white/88",
                 )}
               >
-                加入已有漫画
+                {isComics ? "加入已有漫画" : "加入已有视频"}
               </button>
             </div>
 
-            {comicMode === "existing" ? (
+            {groupMode === "existing" ? (
               <div>
-                <label className="mb-1 block text-xs text-white/62">选择要加入的漫画</label>
+                <label className="mb-1 block text-xs text-white/62">
+                  {isComics ? "选择要加入的漫画" : "选择要加入的视频"}
+                </label>
                 <select
                   value={selectedGroupId}
                   onChange={(event) => setSelectedGroupId(event.target.value)}
                   className="w-full rounded-[12px] border border-white/14 bg-black/25 px-3 py-2 text-sm text-white outline-none transition focus:border-sky-300/50"
                 >
                   <option value="" className="bg-slate-900 text-white">
-                    请选择漫画…
+                    {isComics ? "请选择漫画…" : "请选择视频…"}
                   </option>
                   {existingItems?.map((item) => (
                     <option key={item.id} value={item.id} className="bg-slate-900 text-white">
@@ -516,20 +530,27 @@ export default function AddItemsModal({
                     </option>
                   ))}
                 </select>
+                {isVideos ? (
+                  <p className="mt-1 text-[11px] leading-relaxed text-white/45">
+                    新拖入的视频会并入该条目，按文件名自然顺序排在后面作为新剧集。
+                  </p>
+                ) : null}
               </div>
             ) : (
               <div>
-                <label className="mb-1 block text-xs text-white/62">漫画名称（展示名）</label>
+                <label className="mb-1 block text-xs text-white/62">
+                  {isComics ? "漫画名称（展示名）" : "视频名称（展示名）"}
+                </label>
                 <input
                   value={name}
                   onChange={(event) => {
                     setName(event.target.value);
                     setDuplicateAck(false);
                   }}
-                  placeholder="输入漫画名称…"
+                  placeholder={isComics ? "输入漫画名称…" : "输入视频名称…"}
                   className="w-full rounded-[12px] border border-white/14 bg-black/25 px-3 py-2 text-sm text-white outline-none transition placeholder:text-white/30 focus:border-sky-300/50"
                 />
-                {conflictingComic ? (
+                {isComics && conflictingComic ? (
                   <div className="mt-2 rounded-[10px] border border-amber-300/30 bg-amber-300/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
                     <span className="font-medium">
                       已存在同名漫画《{conflictingComic.title}》
@@ -542,25 +563,27 @@ export default function AddItemsModal({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
-              <label className="shrink-0 text-xs text-white/62">起始章节号</label>
-              <input
-                type="number"
-                min={1}
-                max={9999}
-                value={startChapter}
-                onChange={(event) => setStartChapter(Number(event.target.value))}
-                className="w-20 rounded-[8px] border border-white/14 bg-black/30 px-2 py-1 text-center text-xs text-white outline-none focus:border-sky-300/50"
-              />
-              <span className="text-[11px] leading-relaxed text-white/45">
-                第一个文件作为此章，后续依次 +1
-              </span>
-            </div>
+            {isComics && (
+              <div className="flex items-center gap-2">
+                <label className="shrink-0 text-xs text-white/62">起始章节号</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={9999}
+                  value={startChapter}
+                  onChange={(event) => setStartChapter(Number(event.target.value))}
+                  className="w-20 rounded-[8px] border border-white/14 bg-black/30 px-2 py-1 text-center text-xs text-white outline-none focus:border-sky-300/50"
+                />
+                <span className="text-[11px] leading-relaxed text-white/45">
+                  第一个文件作为此章，后续依次 +1
+                </span>
+              </div>
+            )}
           </div>
         )}
 
-        {/* 展示名 + 目标路径（非漫画模式） */}
-        {!isComics && paths.length > 0 && (
+        {/* 展示名（其他分类：图片 / 音乐 / 小说 等） */}
+        {!canAttachToExisting && paths.length > 0 && (
           <div className="mt-3">
             <label className="mb-1 block text-xs text-white/62">
               展示名（只影响卡片标题，不影响文件夹名）
@@ -580,10 +603,10 @@ export default function AddItemsModal({
             {isComics ? (
               <>
                 <span className="text-white/38">
-                  {comicMode === "existing" ? "将导入到：" : "将新建 1 本漫画："}
+                  {groupMode === "existing" ? "将导入到：" : "将新建 1 本漫画："}
                 </span>
                 <span className="break-all font-mono">
-                  {comicMode === "existing" && selectedGroupId
+                  {groupMode === "existing" && selectedGroupId
                     ? `${resourceRoot}\\comics\\${selectedGroupId}\\source\\`
                     : `${resourceRoot}\\comics\\${nextGroupFolder}\\source\\`}
                 </span>
@@ -596,11 +619,28 @@ export default function AddItemsModal({
                     )
                     .join("、")}
                   {paths.length > 6 ? ` … 等 ${paths.length} 个文件` : ""}
-                  {comicMode === "existing" && selectedGroupId
+                  {groupMode === "existing" && selectedGroupId
                     ? ` · 目标漫画：${existingItems?.find((item) => item.id === selectedGroupId)?.title ?? selectedGroupId}`
                     : trimmedName !== ""
                       ? ` · 漫画标题：${trimmedName}`
                       : ""}
+                </span>
+              </>
+            ) : isVideos && groupMode === "existing" ? (
+              <>
+                <span className="text-white/38">将导入到：</span>
+                <span className="break-all font-mono">
+                  {`${resourceRoot}\\videos\\${selectedGroupId || "…"}\\source\\`}
+                </span>
+                <span className="mt-1 block break-words text-white/38">
+                  {paths
+                    .slice(0, 6)
+                    .map((path) => pathBaseName(path))
+                    .join("、")}
+                  {paths.length > 6 ? ` … 等 ${paths.length} 个文件` : ""}
+                  {selectedGroupId
+                    ? ` · 目标视频：${existingItems?.find((item) => item.id === selectedGroupId)?.title ?? selectedGroupId}`
+                    : ""}
                 </span>
               </>
             ) : (

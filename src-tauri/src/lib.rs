@@ -419,6 +419,7 @@ fn save_library_metadata(
 /// 拖拽添加：把拖入的文件/文件夹复制到素材库对应分类下。
 /// 分组文件夹按分类前缀+序号顺序命名（videos→video_N、images→img_N、games→game_N）；
 /// display_name 作为展示名单独写入 metadata（只影响卡片标题，不影响文件夹名）。
+/// target_group_id 有值时并入该已有条目（用于给视频追加剧集），不改动其标题/分级。
 #[tauri::command]
 fn add_library_items(
   app: AppHandle,
@@ -427,6 +428,7 @@ fn add_library_items(
   drop_paths: Vec<String>,
   display_name: Option<String>,
   rating: Option<u8>,
+  target_group_id: Option<String>,
 ) -> Result<Vec<String>, String> {
   let root = PathBuf::from(&resource_root);
   let category_dir = root.join(&category);
@@ -438,7 +440,21 @@ fn add_library_items(
     .filter(|name| !name.is_empty())
     .map(str::to_string);
 
-  let group_dir = next_sequential_group_dir(&category_dir, &category);
+  // target_group_id 有值时并入已有条目（例如给某个视频追加剧集），否则新建一个分组
+  let (group_dir, is_existing) = match target_group_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+  {
+    Some(group_id) => {
+      let existing = category_dir.join(group_id);
+      if !existing.is_dir() {
+        return Err(format!("目标条目不存在：{group_id}"));
+      }
+      (existing, true)
+    }
+    None => (next_sequential_group_dir(&category_dir, &category), false),
+  };
 
   // 所有拖入项合并进这一个分组
   let source_dir = group_dir.join("source");
@@ -463,7 +479,8 @@ fn add_library_items(
   }
 
   // 小说有约定的素材格式：封面.jpg + 简介.json，导入时自动归位并写进 metadata
-  let (novel_title, novel_summary, novel_tags) = if category == "novels" {
+  // 并入已有条目时不重复解析，避免覆盖原有标题/简介
+  let (novel_title, novel_summary, novel_tags) = if category == "novels" && !is_existing {
     ingest_novel_extras(&group_dir, &source_dir)?
   } else {
     (None, None, None)
@@ -479,7 +496,8 @@ fn add_library_items(
 
   // 展示名与默认分级写入 metadata，与文件夹名解耦。
   // 分级由前端按「当前显示范围」传入：全年龄模式→0，R15 模式→1，18+ 模式→2。
-  if final_title.is_some() || rating.is_some() || novel_summary.is_some() {
+  // 并入已有条目时保持原 metadata 不变（不覆盖它的标题与分级）。
+  if !is_existing && (final_title.is_some() || rating.is_some() || novel_summary.is_some()) {
     let mut metadata = load_library_metadata(&app, &root)?;
     metadata.insert(
       format!("{category}/{group_id}"),

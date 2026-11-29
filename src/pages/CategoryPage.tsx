@@ -925,6 +925,12 @@ export default function CategoryPage({
     return `${prefix}_${maxNumber + 1}`;
   }, [items, category]);
 
+  // 「加入已有漫画 / 视频」选择列表：遵守当前分级过滤，避免在受限模式下露出标题
+  const attachableItems = useMemo(
+    () => items.filter((item) => item.rating <= ratingFilter),
+    [items, ratingFilter],
+  );
+
   // 快捷创建游戏分组文件夹并打开对应目录
   const handleCreateGameFolder = async () => {
     setCreatingGame(true);
@@ -1326,7 +1332,7 @@ export default function CategoryPage({
           category={category}
           resourceRoot={resourceRoot}
           nextGroupFolder={nextGroupFolder}
-          existingItems={category === "comics" ? items : undefined}
+          existingItems={category === "comics" || category === "videos" ? attachableItems : undefined}
           onClose={() => setAddModalOpen(false)}
           onOpenRequest={() => setAddModalOpen(true)}
           onAdded={() => {
