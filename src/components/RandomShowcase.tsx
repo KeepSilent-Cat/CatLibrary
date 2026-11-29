@@ -77,7 +77,9 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
     return null;
   }
 
-  const cover = item.coverImage ?? item.coverThumb;
+  // 一律优先用后端生成的 480px 缩略图：原图可能高达几十 MB，
+  // 背景/卡片/缩略条都只是小尺寸展示，用原图会导致每次切换都重新解码大图而卡顿。
+  const cover = item.coverThumb ?? item.coverImage;
   const arrow =
     "absolute top-[38%] z-20 grid h-10 w-10 -translate-y-1/2 place-items-center rounded-full border border-white/20 bg-black/45 text-white/85 opacity-0 backdrop-blur-md transition hover:bg-black/70 hover:text-white group-hover:opacity-100 disabled:hidden";
 
@@ -97,10 +99,10 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
       {/* 背景：封面模糊铺底 + 左侧渐隐，保证文字可读 */}
       {cover ? (
         <img
-          key={`${item.category}/${item.id}-bg`}
           src={cover}
           alt=""
           aria-hidden
+          decoding="async"
           className="absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-[3px]"
         />
       ) : (
@@ -204,9 +206,10 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
         >
           {cover ? (
             <img
-              key={`${item.category}/${item.id}-card`}
               src={cover}
               alt={item.title}
+              loading="lazy"
+              decoding="async"
               className="h-[190px] w-full object-cover"
             />
           ) : (
@@ -223,7 +226,7 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
           <div className="flex items-center gap-2 overflow-x-auto">
             {queue.map((queued, position) => {
               const active = position === index;
-              const thumb = queued.coverImage ?? queued.coverThumb;
+              const thumb = queued.coverThumb ?? queued.coverImage;
               return (
                 <button
                   key={`${queued.category}/${queued.id}`}
@@ -237,7 +240,13 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
                   }`}
                 >
                   {thumb ? (
-                    <img src={thumb} alt="" className="h-full w-full object-cover" />
+                    <img
+                      src={thumb}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover"
+                    />
                   ) : (
                     <span className="grid h-full w-full place-items-center bg-white/6 text-[9px] text-white/35">
                       无封面
