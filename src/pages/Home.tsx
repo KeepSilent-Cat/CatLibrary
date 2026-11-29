@@ -6,6 +6,7 @@ import {
   BookText,
   Camera,
   Gamepad2,
+  Gift,
   ImageIcon,
   LayoutGrid,
   Newspaper,
@@ -112,7 +113,7 @@ export default function Home() {
   }, [visibleIndex]);
 
   const rooms=[...categoryMeta.map(meta=>({...meta,route:"/"+meta.key,Icon:categoryIcons[meta.key],count:visibleIndex[meta.key].length,unit:"件"})),{key:"board",title:"画板",description:"把参考、灵感与片段，摆进自己的创作桌面。",route:"/board",Icon:LayoutGrid,count:boardCount,unit:"块"},{key:"reports",title:"报道",description:"以文字与媒体编排，整理值得留下的故事。",route:"/reports",Icon:Newspaper,count:reportCount,unit:"篇"}];
-  const showcaseItems=Object.values(visibleIndex).flat();
+  const showcaseItems = useMemo(() => Object.values(visibleIndex).flat(), [visibleIndex]);
   return (
     <section className="glass-panel relative h-full min-h-0 overflow-y-auto rounded-[32px]">
       <div className="p-6">
@@ -180,6 +181,24 @@ export default function Home() {
         </div>
 
         <RandomShowcase items={showcaseItems}/>
+
+        {/* 幸运福袋：从可见馆藏里随机抽一件 */}
+        <button
+          type="button"
+          onClick={() => navigate("/lucky")}
+          className="group mt-7 flex w-full items-center gap-4 overflow-hidden rounded-[24px] border border-white/14 bg-[linear-gradient(100deg,rgba(217,70,239,0.18),rgba(56,189,248,0.12))] px-6 py-5 text-left transition hover:border-fuchsia-300/40 hover:bg-[linear-gradient(100deg,rgba(217,70,239,0.28),rgba(56,189,248,0.18))]"
+        >
+          <div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl border border-white/16 bg-white/10 text-fuchsia-100">
+            <Gift className="h-6 w-6" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-base font-semibold text-white">幸运福袋</h3>
+            <p className="mt-0.5 text-xs text-white/60">
+              从你的藏馆里随机抽一件藏品，看看今天的手气。
+            </p>
+          </div>
+          <ArrowRight className="ml-auto h-5 w-5 shrink-0 text-white/45 transition group-hover:translate-x-0.5 group-hover:text-fuchsia-200" />
+        </button>
         {/* 最近入馆：跨分类最近修改的条目 */}
         {recentItems.length > 0 ? (
           <div className="mt-8">

@@ -8,6 +8,7 @@ import { useAppStore } from "@/store/useAppStore";
 
 // 页面按需加载：首屏只需要外壳 + 首页，其余页面（尤其漫画阅读器、详情页）等真正进入时再下载
 const Home = lazy(() => import("@/pages/Home"));
+const LuckyBagPage = lazy(() => import("@/pages/LuckyBagPage"));
 const CategoryPage = lazy(() => import("@/pages/CategoryPage"));
 const FavoritesPage = lazy(() => import("@/pages/FavoritesPage"));
 const LibraryDetailPage = lazy(() => import("@/pages/LibraryDetailPage"));
@@ -56,6 +57,7 @@ export default function App() {
         <Routes>
           <Route element={<AppShell />}>
             <Route path="/" element={<Home />} />
+            <Route path="/lucky" element={<LuckyBagPage />} />
             <Route path="/images" element={<CategoryPage key="images" category="images" />} />
             <Route path="/images/:itemId" element={<ContentGate category="images"><ComicReaderPage category="images" /></ContentGate>} />
             <Route path="/videos" element={<CategoryPage key="videos" category="videos" />} />

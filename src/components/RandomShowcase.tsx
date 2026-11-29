@@ -2,20 +2,34 @@ import { ArrowRight, ChevronLeft, ChevronRight, Shuffle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { categoryMeta, type LibraryItem } from "@/data/library";
+import { shuffle } from "@/lib/random-pick";
 
 const ROTATE_MS = 7000;
-const THUMB_COUNT = 6;
+/** 每次「探索队列」随机抽取的条目数量 */
+const QUEUE_SIZE = 10;
+
+/** 从馆藏里随机抽一组组成队列；不足 QUEUE_SIZE 时全部取用。 */
+function buildQueue(items: LibraryItem[]): LibraryItem[] {
+  return shuffle(items).slice(0, Math.min(QUEUE_SIZE, items.length));
+}
 
 /** 首页「探索队列」：Steam 商店风格的整幅大图 + 侧栏信息 + 底部缩略图队列 */
 export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
   const navigate = useNavigate();
+  // 按内容标识判断是否需要重抽：条目集合变化（切库 / 改分级过滤）时才会换一组
   const listKey = items.map((item) => `${item.category}/${item.id}`).join("|");
-  const [cursor, setCursor] = useState(() => ({ key: listKey, index: 0 }));
+  const [deck, setDeck] = useState(() => ({ key: listKey, queue: buildQueue(items), index: 0 }));
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
 
-  const count = items.length;
-  const index = cursor.key === listKey ? cursor.index % Math.max(1, count) : 0;
+  // 内容变了：就地换一组新的随机队列（渲染期调整 state，避免多渲染一帧旧数据）
+  if (deck.key !== listKey) {
+    setDeck({ key: listKey, queue: buildQueue(items), index: 0 });
+  }
+
+  const queue = deck.queue;
+  const count = queue.length;
+  const index = count > 0 ? deck.index % count : 0;
 
   useEffect(() => {
     if (count < 2) {
@@ -25,38 +39,39 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
       return;
     }
     const timer = window.setInterval(() => {
-      setCursor((current) => ({
-        key: listKey,
-        index: (current.key === listKey ? current.index + 1 : 1) % count,
-      }));
+      setDeck((current) => {
+        const next = current.index + 1;
+        // 队列走到头：重新随机抽一组，让「随机展示」持续下去
+        if (next >= current.queue.length) {
+          return { ...current, queue: buildQueue(items), index: 0 };
+        }
+        return { ...current, index: next };
+      });
     }, ROTATE_MS);
     return () => window.clearInterval(timer);
-  }, [count, hovered, focused, listKey]);
+  }, [count, hovered, focused, items]);
 
-  const item = items[index];
+  const item = queue[index];
   const meta = useMemo(
     () => categoryMeta.find((entry) => entry.key === item?.category),
     [item?.category],
   );
 
+  // 队列内部按顺序左右切换
   const go = (next: number) => {
     if (count < 2) {
       return;
     }
-    setCursor({ key: listKey, index: ((next % count) + count) % count });
+    setDeck((current) => ({ ...current, index: ((next % count) + count) % count }));
   };
 
-  // 底部缩略图队列：从当前项往后取若干个，形成「接下来要看什么」的感觉
-  const queue = useMemo(() => {
-    if (count === 0) {
-      return [] as Array<{ item: LibraryItem; position: number }>;
+  // 「换一个」= 重新随机抽一个队列
+  const reshuffle = () => {
+    if (count < 2) {
+      return;
     }
-    const size = Math.min(THUMB_COUNT, count);
-    return Array.from({ length: size }, (_, offset) => ({
-      item: items[(index + offset) % count],
-      position: (index + offset) % count,
-    }));
-  }, [items, index, count]);
+    setDeck((current) => ({ ...current, queue: buildQueue(items), index: 0 }));
+  };
 
   if (!item) {
     return null;
@@ -129,6 +144,9 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
                 {item.rating === 2 ? "18+" : "R15"}
               </span>
             ) : null}
+            <span className="rounded-full border border-white/14 bg-white/8 px-2.5 py-0.5 text-[10px] text-white/55">
+              随机队列 · {count} 件
+            </span>
           </div>
 
           <h2 className="mt-2.5 line-clamp-1 text-[22px] font-semibold leading-tight text-white">
@@ -168,7 +186,7 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
             </button>
             <button
               type="button"
-              onClick={() => go(index + 1)}
+              onClick={reshuffle}
               disabled={count < 2}
               className="inline-flex items-center gap-1.5 rounded-full border border-white/18 bg-white/8 px-3.5 py-1.5 text-xs text-white/75 transition hover:bg-white/16 disabled:opacity-40"
             >
@@ -199,11 +217,11 @@ export default function RandomShowcase({ items }: { items: LibraryItem[] }) {
         </button>
       </div>
 
-      {/* 底部缩略图队列 */}
+      {/* 底部缩略图队列：整组随机队列，点任意一张即跳过去 */}
       {count > 1 ? (
         <div className="relative border-t border-white/10 bg-black/35 px-5 py-3">
           <div className="flex items-center gap-2 overflow-x-auto">
-            {queue.map(({ item: queued, position }) => {
+            {queue.map((queued, position) => {
               const active = position === index;
               const thumb = queued.coverImage ?? queued.coverThumb;
               return (
