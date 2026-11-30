@@ -1,6 +1,6 @@
 [package]
 name = "cat_library"
-version = "0.2.5"
+version = "0.2.6"
 description = "ZeroCat local media index desktop shell"
 authors = ["ZeroCat"]
 license = ""
@@ -27,6 +27,8 @@ winapi = { version = "0.3", features = ["winuser", "wingdi", "windef", "winbase"
 flate2 = "1.0"
 # 小说阅读：中文 txt 大量是 GBK/GB18030 编码，需要正确解码
 encoding_rs = "0.8"
+# 小说阅读：epub 与 zip 都是 zip 容器，需要解压取出正文（只开 deflate，够用且体积小）
+zip = { version = "2", default-features = false, features = ["deflate"] }
 # 日志：把 wry / WebView2 的错误写进启动日志，否则桌面端出错时完全看不到原因
 log = "0.4"
 # 列表卡片缩略图：只需常见图片格式的解码 + jpeg/png 编码

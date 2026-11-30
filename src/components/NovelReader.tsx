@@ -21,11 +21,7 @@ interface NovelChapter {
 
 /** 章节名去掉扩展名，作为目录里的显示名 */
 function chapterLabel(chapter: NovelChapter): string {
-  return chapter.relativePath.replace(/\.(txt|md|markdown|epub)$/i, "");
-}
-
-function isEpub(chapter: NovelChapter): boolean {
-  return /\.epub$/i.test(chapter.relativePath);
+  return chapter.relativePath.replace(/\.(txt|md|markdown|epub|zip)$/i, "");
 }
 
 const CHUNK_CHARS = 20000;
@@ -156,11 +152,6 @@ export default function NovelReader({ itemId }: { itemId: string }) {
       setText("");
       return;
     }
-    if (isEpub(file)) {
-      setText("");
-      setError("EPUB 暂不支持在应用内阅读，可用外部阅读器打开。");
-      return;
-    }
 
     let cancelled = false;
     setLoadingText(true);
@@ -240,7 +231,7 @@ export default function NovelReader({ itemId }: { itemId: string }) {
   if (files.length === 0) {
     return (
       <div className="flex h-[52vh] items-center justify-center rounded-[28px] bg-black/16 text-sm text-white/55">
-        这个条目下还没有可阅读的文本文件（支持 txt / md）。
+        这个条目下还没有可阅读的文本文件（支持 txt / md / epub，以及内含文本的 zip）。
       </div>
     );
   }

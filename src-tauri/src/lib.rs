@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
   collections::HashMap,
   env, fs,
-  io::Write,
+  io::{Read, Write},
   path::{Path, PathBuf},
   sync::{
     atomic::{AtomicUsize, Ordering},
@@ -22,8 +22,8 @@ const THUMBNAIL_DIR_NAME: &str = "thumbnails";
 pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v"];
 const GAME_FILE_EXTENSIONS: &[&str] = &["exe", "apk", "zip", "rar", "7z", "001", "iso"];
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma"];
-/// 小说可导入的文件：纯文本为主，epub 只做列出（不解析）
-const NOVEL_EXTENSIONS: &[&str] = &["txt", "md", "markdown", "epub"];
+/// 小说可导入/阅读的文件：纯文本、epub（解析出正文）、zip（解出包内 txt）
+const NOVEL_EXTENSIONS: &[&str] = &["txt", "md", "markdown", "epub", "zip"];
 const PREFERRED_GAME_IMAGE_NAMES: &[&str] = &["cover", "poster", "title", "icon", "presplash_background"];
 
 #[derive(Serialize)]
@@ -1656,8 +1656,8 @@ fn list_novel_chapters(
   Ok(chapters)
 }
 
-/// 读取小说正文：优先 UTF-8，失败则按 GB18030（兼容 GBK/GB2312）解码。
-/// 单次上限 8MB，避免误拖入超大文件把界面卡死。
+/// 读取小说正文：txt/md 直接解码；epub 解析出正文；zip 解出包内文本。
+/// 纯文本单次上限 24MB，避免误拖入超大文件把界面卡死。
 #[tauri::command]
 fn read_novel_text(path: String) -> Result<String, String> {
   const MAX_BYTES: u64 = 24 * 1024 * 1024;
@@ -1668,6 +1668,15 @@ fn read_novel_text(path: String) -> Result<String, String> {
   }
   if !has_extension(&file_path, NOVEL_EXTENSIONS) {
     return Err("不是支持的文本格式".to_string());
+  }
+
+  // epub / zip 都是压缩容器：解析出正文，不受原始文件体积限制
+  //（epub 里插图能占几十 MB，但正文本身很小）
+  if has_extension(&file_path, &["epub"]) {
+    return read_epub_text(&file_path);
+  }
+  if has_extension(&file_path, &["zip"]) {
+    return read_zip_text(&file_path);
   }
 
   let metadata = fs::metadata(&file_path).map_err(|error| error.to_string())?;
@@ -1698,6 +1707,331 @@ fn decode_text_bytes(bytes: &[u8]) -> String {
     Err(_) => {
       let (text, _, _) = encoding_rs::GB18030.decode(bytes);
       text.into_owned()
+    }
+  }
+}
+
+/// 从 zip 里按名读取条目的原始字节
+fn zip_read_entry(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<Vec<u8>> {
+  let mut entry = archive.by_name(name).ok()?;
+  let mut buffer = Vec::new();
+  entry.read_to_end(&mut buffer).ok()?;
+  Some(buffer)
+}
+
+/// 按名读取 zip 条目；找不到时退回「以该名结尾」的模糊匹配（兼容大小写/路径写法差异）
+fn zip_read_named(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<Vec<u8>> {
+  if let Some(bytes) = zip_read_entry(archive, name) {
+    return Some(bytes);
+  }
+  let target = name.to_ascii_lowercase();
+  let mut matched: Option<String> = None;
+  for index in 0..archive.len() {
+    if let Ok(entry) = archive.by_index(index) {
+      let entry_name = entry.name().to_string();
+      if entry_name.to_ascii_lowercase().ends_with(&target) {
+        matched = Some(entry_name);
+        break;
+      }
+    }
+  }
+  matched.and_then(|entry_name| zip_read_entry(archive, &entry_name))
+}
+
+/// 从 XML 标签片段里取属性值（同时兼容单引号/双引号）
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+  for quote in ['"', '\''] {
+    let needle = format!("{name}={quote}");
+    if let Some(position) = tag.find(&needle) {
+      let start = position + needle.len();
+      if let Some(length) = tag[start..].find(quote) {
+        return Some(tag[start..start + length].to_string());
+      }
+    }
+  }
+  None
+}
+
+/// 找出所有 `<name ...>` 开标签片段（name 后必须跟空白、'/' 或 '>'，避免 item 命中 itemref）
+fn tag_snippets(xml: &str, name: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let needle = format!("<{name}");
+  let mut cursor = 0usize;
+  while let Some(offset) = xml[cursor..].find(&needle) {
+    let start = cursor + offset;
+    let after = xml[start + needle.len()..].chars().next();
+    let is_this_tag = matches!(after, Some(character) if character.is_whitespace() || character == '/' || character == '>');
+    let end = match xml[start..].find('>') {
+      Some(length) => start + length + 1,
+      None => break,
+    };
+    if is_this_tag {
+      out.push(xml[start..end].to_string());
+    }
+    cursor = end;
+  }
+  out
+}
+
+/// 解析 EPUB：按 OPF spine 顺序把各章节 HTML 抽成纯文本
+fn read_epub_text(path: &Path) -> Result<String, String> {
+  let file = fs::File::open(path).map_err(|error| error.to_string())?;
+  let mut archive =
+    zip::ZipArchive::new(file).map_err(|error| format!("无法解析 EPUB：{error}"))?;
+
+  // 1. container.xml 里拿到 OPF 路径
+  let opf_name = zip_read_named(&mut archive, "META-INF/container.xml")
+    .map(|bytes| decode_text_bytes(&bytes))
+    .and_then(|xml| extract_attr(&xml, "full-path"))
+    .unwrap_or_default();
+
+  // 2. 解析 OPF 得到章节文件的排列顺序
+  let mut order: Vec<String> = Vec::new();
+  if !opf_name.is_empty() {
+    if let Some(bytes) = zip_read_entry(&mut archive, &opf_name) {
+      let opf = decode_text_bytes(&bytes);
+      let base = opf_name
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default();
+      order = epub_spine_order(&opf, &base);
+    }
+  }
+
+  // 3. 兜底：OPF 解析不出顺序时，按自然顺序读取所有 html/xhtml
+  if order.is_empty() {
+    let mut candidates: Vec<String> = Vec::new();
+    for index in 0..archive.len() {
+      if let Ok(entry) = archive.by_index(index) {
+        let name = entry.name().to_string();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm") {
+          candidates.push(name);
+        }
+      }
+    }
+    candidates.sort_by(|left, right| natural_compare(left, right));
+    order = candidates;
+  }
+
+  // 4. 逐个抽出正文
+  let mut text = String::new();
+  for name in order {
+    let Some(bytes) = zip_read_entry(&mut archive, &name) else {
+      continue;
+    };
+    let body = html_to_text(&decode_text_bytes(&bytes));
+    let body = body.trim();
+    if body.is_empty() {
+      continue;
+    }
+    if !text.is_empty() {
+      text.push_str("\n\n");
+    }
+    text.push_str(body);
+  }
+
+  if text.trim().is_empty() {
+    return Err("这个 EPUB 里没有可提取的正文".to_string());
+  }
+  Ok(text)
+}
+
+/// 解析 OPF 的 spine 顺序，返回拼好目录前缀的章节文件相对路径
+fn epub_spine_order(opf: &str, base: &str) -> Vec<String> {
+  let mut manifest: HashMap<String, String> = HashMap::new();
+  for item in tag_snippets(opf, "item") {
+    if let (Some(id), Some(href)) = (extract_attr(&item, "id"), extract_attr(&item, "href")) {
+      if !href.starts_with("http") {
+        manifest.insert(id, href);
+      }
+    }
+  }
+
+  let mut order = Vec::new();
+  for itemref in tag_snippets(opf, "itemref") {
+    if let Some(idref) = extract_attr(&itemref, "idref") {
+      if let Some(href) = manifest.get(&idref) {
+        order.push(join_zip_path(base, href));
+      }
+    }
+  }
+  order
+}
+
+/// 拼接 zip 内部相对路径（'/' 分隔，处理 './' 与 '../'）
+fn join_zip_path(base: &str, href: &str) -> String {
+  let mut parts: Vec<&str> = Vec::new();
+  if !base.is_empty() {
+    parts.extend(
+      base
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != "."),
+    );
+  }
+  for segment in href.split('/') {
+    match segment {
+      "" | "." => {}
+      ".." => {
+        parts.pop();
+      }
+      other => parts.push(other),
+    }
+  }
+  parts.join("/")
+}
+
+/// 解出 zip 内所有 txt/md 文本并按自然顺序拼接
+fn read_zip_text(path: &Path) -> Result<String, String> {
+  let file = fs::File::open(path).map_err(|error| error.to_string())?;
+  let mut archive =
+    zip::ZipArchive::new(file).map_err(|error| format!("无法解析压缩包：{error}"))?;
+
+  let mut names: Vec<String> = Vec::new();
+  for index in 0..archive.len() {
+    if let Ok(entry) = archive.by_index(index) {
+      if entry.is_dir() {
+        continue;
+      }
+      let name = entry.name().to_string();
+      if has_extension(Path::new(&name), &["txt", "md", "markdown"]) {
+        names.push(name);
+      }
+    }
+  }
+  names.sort_by(|left, right| natural_compare(left, right));
+
+  if names.is_empty() {
+    return Err("压缩包里没有可阅读的文本文件（仅支持 txt / md）".to_string());
+  }
+
+  let mut text = String::new();
+  for name in names {
+    let Some(bytes) = zip_read_entry(&mut archive, &name) else {
+      continue;
+    };
+    let body = decode_text_bytes(&bytes);
+    let body = body.trim();
+    if body.is_empty() {
+      continue;
+    }
+    if !text.is_empty() {
+      text.push_str("\n\n");
+    }
+    text.push_str(body);
+  }
+
+  if text.trim().is_empty() {
+    return Err("压缩包里没有可阅读的文本内容".to_string());
+  }
+  Ok(text)
+}
+
+/// HTML 转纯文本：去掉 script/style 与标签，还原常见实体，块级标签断行
+fn html_to_text(html: &str) -> String {
+  const BLOCK_TAGS: &[&str] = &[
+    "p", "div", "br", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "td", "section", "article",
+    "blockquote", "pre", "hr",
+  ];
+
+  let mut raw = String::with_capacity(html.len() / 2);
+  let mut chars = html.chars().peekable();
+  let mut in_tag = false;
+  let mut tag = String::new();
+  let mut skip: Option<String> = None;
+
+  while let Some(character) = chars.next() {
+    if in_tag {
+      if character == '>' {
+        in_tag = false;
+        let closing = tag.trim_start().starts_with('/');
+        let name = tag
+          .trim_start_matches('/')
+          .trim()
+          .chars()
+          .take_while(|value| !value.is_whitespace() && *value != '/')
+          .collect::<String>()
+          .to_ascii_lowercase();
+
+        if let Some(skipping) = &skip {
+          if closing && *skipping == name {
+            skip = None;
+          }
+        } else if !closing && (name == "script" || name == "style") {
+          skip = Some(name);
+        } else if BLOCK_TAGS.contains(&name.as_str()) && !raw.ends_with('\n') {
+          raw.push('\n');
+        }
+        tag.clear();
+      } else {
+        tag.push(character);
+      }
+      continue;
+    }
+
+    if skip.is_some() {
+      if character == '<' {
+        in_tag = true;
+        tag.clear();
+      }
+      continue;
+    }
+
+    match character {
+      '<' => {
+        in_tag = true;
+        tag.clear();
+      }
+      '&' => {
+        let mut entity = String::from("&");
+        let mut guard = 0;
+        while let Some(&next) = chars.peek() {
+          if guard >= 10 || !(next.is_ascii_alphanumeric() || next == '#' || next == ';') {
+            break;
+          }
+          entity.push(next);
+          chars.next();
+          guard += 1;
+          if next == ';' {
+            break;
+          }
+        }
+        raw.push_str(&decode_entity(&entity));
+      }
+      _ => raw.push(character),
+    }
+  }
+
+  raw
+    .lines()
+    .map(|line| line.trim())
+    .filter(|line| !line.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// 还原 HTML 实体（常见具名 + 十进制/十六进制数字实体）
+fn decode_entity(entity: &str) -> String {
+  match entity {
+    "&amp;" => "&".to_string(),
+    "&lt;" => "<".to_string(),
+    "&gt;" => ">".to_string(),
+    "&quot;" => "\"".to_string(),
+    "&apos;" => "'".to_string(),
+    "&nbsp;" => " ".to_string(),
+    _ => {
+      if let Some(rest) = entity.strip_prefix("&#") {
+        let body = rest.strip_suffix(';').unwrap_or(rest);
+        let code = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+          u32::from_str_radix(hex, 16).ok()
+        } else {
+          body.parse::<u32>().ok()
+        };
+        if let Some(value) = code.and_then(char::from_u32) {
+          return value.to_string();
+        }
+      }
+      entity.to_string()
     }
   }
 }
@@ -5583,6 +5917,94 @@ mod novel_ingest_tests {
     assert!(title.is_none());
     assert!(summary.is_none());
     assert!(tags.is_none());
+
+    let _ = fs::remove_dir_all(&root);
+  }
+}
+
+#[cfg(test)]
+mod novel_parse_tests {
+  use super::*;
+
+  /// 用「不压缩」方式拼一个 zip（epub 本质也是 zip），避免依赖压缩特性
+  fn build_archive(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = fs::File::create(path).expect("create archive");
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+      .compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in entries {
+      writer.start_file(*name, options).expect("start file");
+      writer.write_all(bytes).expect("write entry");
+    }
+    writer.finish().expect("finish");
+  }
+
+  fn test_root(tag: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+      .join("target")
+      .join("novel-parse-tests")
+      .join(tag)
+  }
+
+  #[test]
+  fn extracts_epub_text_in_spine_order() {
+    let root = test_root("epub");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("root dir");
+    let path = root.join("book.epub");
+    build_archive(
+      &path,
+      &[
+        (
+          "META-INF/container.xml",
+          br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        ),
+        (
+          "OEBPS/content.opf",
+          br#"<package><manifest><item href="Text/a.xhtml" id="a.xhtml"/><item href="Text/b.xhtml" id="b.xhtml"/></manifest><spine><itemref idref="b.xhtml"/><itemref idref="a.xhtml"/></spine></package>"#,
+        ),
+        (
+          "OEBPS/Text/a.xhtml",
+          "<html><body><h1>第一章 起点</h1><p>你好&amp;世界</p></body></html>".as_bytes(),
+        ),
+        (
+          "OEBPS/Text/b.xhtml",
+          b"<html><body><p>BBB</p><script>var x = 1;</script></body></html>",
+        ),
+      ],
+    );
+
+    let text = read_epub_text(&path).expect("epub text");
+    // spine 里 b 排在 a 前面，所以 BBB 应在「第一章」之前
+    let first = text.find("BBB").expect("has BBB");
+    let second = text.find("第一章").expect("has chapter");
+    assert!(first < second, "text={text}");
+    assert!(text.contains("你好&世界"), "text={text}");
+    assert!(!text.contains("var x"), "script 应被丢弃：{text}");
+
+    let _ = fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn extracts_text_from_zip_naturally_sorted() {
+    let root = test_root("zip");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("root dir");
+    let path = root.join("book.zip");
+    build_archive(
+      &path,
+      &[
+        ("10.txt", "第十章".as_bytes()),
+        ("2.txt", "第二章".as_bytes()),
+        ("cover.jpg", &[1u8, 2, 3]),
+      ],
+    );
+
+    let text = read_zip_text(&path).expect("zip text");
+    let second = text.find("第二章").expect("has 2");
+    let tenth = text.find("第十章").expect("has 10");
+    // 自然排序：2 在 10 前面
+    assert!(second < tenth, "text={text}");
 
     let _ = fs::remove_dir_all(&root);
   }
